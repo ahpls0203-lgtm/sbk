@@ -57,7 +57,8 @@ final class Conflict: NSObject {
             text.font = .systemFont(ofSize:15)
             text.string = drafts.map { draft in
                 let main = (draft.partial ? "未收齐的片段\n" : "") + draft.text
-                return draft.text == draft.original ? main : main + "\n\n识别原文\n" + draft.original
+                guard let original = draft.original, draft.text != original else { return main }
+                return main + "\n\n识别原文\n" + original
             }.joined(separator:"\n\n────────\n\n")
             scroll.frame = w.contentView!.bounds
             scroll.autoresizingMask = [.width,.height]

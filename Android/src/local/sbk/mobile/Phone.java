@@ -80,7 +80,7 @@ final class Phone implements Link.Events {
         ending=choice;
         String id=pending;
         change(Mode.DRAINING);
-        if(!ready() || !link.finish(id)) failed(id);
+        if(!ready() || !link.finish(id,choice.name())) failed(id);
     }
     @Override public void transcript(String id,long next,String value,boolean complete) {
         if(!accepts(id) || (mode!=Mode.RECORDING && mode!=Mode.DRAINING) || value==null || next<=sequence) return;
@@ -120,13 +120,14 @@ final class Phone implements Link.Events {
         transmit(mode==Mode.PREVIEW?Link.Source.REFINED:Link.Source.EDITED,text);
     }
     void clipboard(String content) {
+        if(link.voiceOnly()){ ui.notice("远程仅支持听写"); return; }
         if(mode!=Mode.IDLE || !available()) return;
         if(empty(content)) { ui.notice("剪贴板没有可发送的文字"); return; }
         transmit(Link.Source.CLIPBOARD,content);
     }
     boolean preparingImage(){return mode==Mode.SENDING && imageJob && !committed && pending!=null;}
     String beginImage(){
-        if(mode!=Mode.IDLE || !ready() || !ui.imageAllowed()) return null;
+        if(link.voiceOnly() || mode!=Mode.IDLE || !ready() || !ui.imageAllowed()) return null;
         imageJob=true; committed=uploaded=false;
         pending=id();
         sending=Link.Source.CLIPBOARD;
@@ -264,7 +265,10 @@ final class Phone implements Link.Events {
         change(Mode.IDLE);
         if(speaking) ui.feedback(Cue.CANCEL);
     }
-    void pad() { if(mode==Mode.IDLE) change(Mode.PAD); }
+    void pad() {
+        if(link.voiceOnly()){ ui.notice("远程仅支持听写"); return; }
+        if(mode==Mode.IDLE) change(Mode.PAD);
+    }
     void leavePad() {
         if(mode!=Mode.PAD) return;
         link.pointer(Link.Action.RELEASE_ALL,0,0);

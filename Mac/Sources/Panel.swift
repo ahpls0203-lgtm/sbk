@@ -76,26 +76,39 @@ private final class Spectrum: NSView {
     var energy = 0.0
     var sound = 0.0
     var waiting = false
-    private let count = 218
-    private lazy var segments: [(CGPoint, CGPoint, Double)] = {
-        // 彩光留在玻璃里面。外缘由系统折射，长边和圆角沿同一条弧长坐标流动。
-        let p = Capsule.pill.insetBy(dx: 2, dy: 2), r = p.height / 2, w = p.width - p.height
-        let arc = Double.pi * r
-        func point(_ index: Int) -> CGPoint {
-            let distance = Double(index) / Double(count) * (w + arc) * 2
-            if distance < w { return CGPoint(x: p.minX + r + distance, y: p.maxY) }
-            if distance < w + arc {
-                let t = (distance - w) / r
-                return CGPoint(x: p.maxX - r + sin(t) * r, y: p.midY + cos(t) * r)
+    // 每个亚像素只混合一次。缓存到圆弧的距离及弧长，避免许多独立短线叠出锯齿。
+    private static let samples = 1024
+    private struct Point {
+        let offset:Int, sample:Int
+        let core:Float, halo:Float
+    }
+    private static let width = Int(Capsule.size.width * 2)
+    private static let height = Int(Capsule.size.height * 2)
+    private static let perimeter:[Point] = {
+        let p = Capsule.pill.insetBy(dx:2,dy:2), r = p.height/2
+        let left = p.minX+r, right = p.maxX-r, w = right-left, arc = Double.pi*r
+        var points = [Point]()
+        for row in 0..<height {
+            let dy = p.midY - (Double(row)+0.5)/2
+            for column in 0..<width {
+                let x = (Double(column)+0.5)/2
+                let dx = x - min(right,max(left,x))
+                let distance = abs(r-hypot(dx,dy))
+                guard distance < 7 else { continue }
+                let s:Double
+                if dx > 0 { s = w + r*atan2(dx,dy) }
+                else if dx < 0 { s = 2*w + arc + r*atan2(-dx,-dy) }
+                else { s = dy >= 0 ? x-left : w+arc+right-x }
+                let index = Int((s * Double(samples)/(2*(w+arc))).rounded()) % samples
+                let core = Float(min(1,max(0,(1.03-distance)/0.54)))
+                let halo = Float(exp(-distance*distance/10))
+                points.append(Point(offset:row*width+column,sample:index,core:core,halo:halo))
             }
-            if distance < w * 2 + arc {
-                return CGPoint(x: p.maxX - r - (distance - w - arc), y: p.minY)
-            }
-            let t = (distance - 2*w - arc) / r
-            return CGPoint(x: p.minX + r - sin(t) * r, y: p.midY - cos(t) * r)
         }
-        return (0..<count).map { (point($0), point($0 + 1), Double($0) / Double(count)) }
+        return points
     }()
+    private static let space = CGColorSpaceCreateDeviceRGB()
+    private var pixels = [SIMD4<UInt8>](repeating:.zero,count:Spectrum.width * Spectrum.height)
     // 局部反光随音量明暗，外圈色段另按周长连续走动。
     private func reflect(_ ctx:CGContext, in p:NSRect) {
         guard sound > 0.001 else { return }
@@ -142,38 +155,37 @@ private final class Spectrum: NSView {
             return
         }
         let dark = effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua
-        let colors = segments.map { segment -> (CGColor, CGColor) in
-            let u = segment.2
-            let light = Glint.sample(u, phase:phase)
+        var colors = [(SIMD4<Float>,SIMD4<Float>)]()
+        colors.reserveCapacity(Self.samples)
+        for sample in 0..<Self.samples {
+            let u = Double(sample)/Double(Self.samples)
+            let light = Glint.sample(u,phase:phase)
             let band = (u + 1.63 - phase).truncatingRemainder(dividingBy:1) * 7
             let index = floor(band)
             let blend = min(1,max(0,(band-index-0.24)/0.52))
-            let hue = ((index + blend*blend*(3-2*blend))/7).truncatingRemainder(dividingBy:1)
-            let gain = light.tail * energy
-            let white = light.core * energy * (dark ? 1 : 0.73)
-            let base = 0.30 + 0.56 * energy
-            let saturation = min(1,energy*1.3) * (dark ? 0.75 : 0.94) * (1-white)
-            let line = NSColor(hue:hue,saturation:saturation,brightness:dark ? 1 : 0.84+white*0.16,
-                               alpha:base+(1-base)*max(white,gain))
-            let halo = NSColor(hue:hue, saturation:0.94, brightness:1, alpha:0.18 * energy + 0.82 * gain)
-            return (line.cgColor, halo.cgColor)
+            let hue = Float((index+blend*blend*(3-2*blend))/7)
+            func channel(_ offset:Float) -> Float { min(1,max(0,abs((hue*6+offset).truncatingRemainder(dividingBy:6)-3)-1)) }
+            let pigment = SIMD4<Float>(channel(0),channel(4),channel(2),1)
+            let head = Float(light.core * energy)
+            let saturation = Float(min(1,energy*1.3)) * (dark ? 0.75 : 0.94) * (1-head)
+            let value:Float = dark ? 1 : 0.84+head*0.16
+            var line = (SIMD4<Float>(repeating:1) - (SIMD4<Float>(repeating:1)-pigment)*saturation)*value
+            line.w = 1
+            colors.append((line * Float(0.30+0.62*energy),pigment * Float((0.19+0.42*light.tail)*energy)))
         }
-        ctx.setLineCap(.round)
-        for (width, alpha) in [(13.0,0.10),(8.0,0.21),(5.1,0.34),(3.1,0.52),(1.55,0.97)] {
-            ctx.saveGState()
-            ctx.setAlpha(alpha)
-            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-            ctx.setBlendMode(.copy)
-            ctx.setLineWidth(width)
-            for (i, segment) in segments.enumerated() {
-                ctx.setStrokeColor(width < 2 ? colors[i].0 : colors[i].1)
-                ctx.move(to: segment.0)
-                ctx.addLine(to: segment.1)
-                ctx.strokePath()
-            }
-            ctx.endTransparencyLayer()
-            ctx.restoreGState()
+        for point in Self.perimeter {
+            let (line,halo) = colors[point.sample]
+            let ink = line*point.core
+            let rgba = ink + halo * (point.halo*(1-ink.w))
+            pixels[point.offset] = SIMD4<UInt8>(UInt8(rgba.x*255),UInt8(rgba.y*255),UInt8(rgba.z*255),UInt8(rgba.w*255))
         }
+        let data = pixels.withUnsafeBytes { Data($0) }
+        guard let source = CGDataProvider(data:data as CFData),
+              let image = CGImage(width:Self.width,height:Self.height,bitsPerComponent:8,bitsPerPixel:32,
+                bytesPerRow:Self.width*4,space:Self.space,
+                bitmapInfo:CGBitmapInfo(rawValue:CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider:source,decode:nil,shouldInterpolate:true,intent:.defaultIntent) else { return }
+        ctx.draw(image,in:bounds)
     }
 }
 
@@ -421,25 +433,20 @@ private final class Bars: NSView {
             return
         }
         let waiting = mark == .waiting
-        let count = waiting ? 9 : 25
-        let center = waiting ? bounds.midX-17 : bounds.midX
+        let center = waiting ? bounds.midX-9 : bounds.midX
         let wave = NSBezierPath()
-        let width = highContrast ? 3.1 : 2.65
-        for (i, value) in flow.barHeights(count: count, reduceMotion: reduceMotion).enumerated() {
-            let height = max(width,value * 0.85)
-            let x = center + Double(i-count/2)*4.5
-            wave.appendRoundedRect(NSRect(x:x-width/2, y:bounds.midY-height/2, width:width, height:height),
-                                   xRadius:width/2, yRadius:width/2)
+        let width = 2.0
+        for (i,height) in flow.barHeights(reduceMotion:reduceMotion).enumerated() {
+            let x = center + Double(i-10) * 5
+            wave.appendRoundedRect(NSRect(x:x-width/2,y:bounds.midY-height/2,width:width,height:height),
+                                   xRadius:1,yRadius:1)
         }
         ctx.saveGState()
         ctx.setShadow(offset: CGSize(width:0,height:-0.55), blur:2.2, color:contrast.withAlphaComponent(dark ? 0.66 : 0.77).cgColor)
-        contrast.withAlphaComponent(highContrast ? 0.92 : 0.58).setStroke()
-        wave.lineWidth = highContrast ? 1.1 : 0.78
-        wave.stroke()
         foreground.setFill()
         wave.fill()
         ctx.restoreGState()
-        if waiting { icon(.waiting,center:bounds.midX+25,size:16) }
+        if waiting { icon(.waiting,center:bounds.midX+58,size:14) }
     }
 }
 
@@ -513,13 +520,13 @@ final class HUD {
             panel.setFrameOrigin(NSPoint(x:shake.anchor.x + Self.shakeOffset(at:elapsed),y:shake.anchor.y))
         } else { draw(ProcessInfo.processInfo.systemUptime) }
     }
-    func begin(_ now: Double, animate: Bool = false) {
+    func begin(_ now: Double, animate: Bool = false, message:String? = nil) {
         dismiss?.cancel()
         stopFrames()
         flow = Flow()
         start = now
         ended = nil
-        hint = nil
+        hint = message
         draw(now)
         let pointer = NSEvent.mouseLocation
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main {

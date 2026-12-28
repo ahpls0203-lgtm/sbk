@@ -16,6 +16,9 @@ import android.view.inputmethod.EditorInfo;
 import android.view.*;
 import android.widget.*;
 import java.util.function.Consumer;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 
 public class MainActivity extends Activity implements Phone.UI {
     static final String APP_NAME="言漾 VoxRipple";
@@ -88,7 +91,25 @@ public class MainActivity extends Activity implements Phone.UI {
     };
     private final Runnable deadline=()->{ if(waitingFor!=null) phone.failed(waitingFor); };
 
-    protected Link createLink() { return new Direct(new PhoneKeys(this),action->ui.post(action)); }
+    private byte[] asset(String name,int limit) throws IOException {
+        try(InputStream in=getAssets().open("Relay/"+name)){
+            ByteArrayOutputStream data=new ByteArrayOutputStream();
+            byte[] buffer=new byte[2048];
+            int count;
+            while((count=in.read(buffer))!=-1){
+                if(data.size()+count>limit) throw new IOException();
+                data.write(buffer,0,count);
+            }
+            return data.toByteArray();
+        }
+    }
+    protected Link createLink() {
+        Wire.RelaySite site=null;
+        try {
+            site=new Wire.RelaySite(new String(asset("endpoint.txt",262),StandardCharsets.US_ASCII),asset("server.der",65536));
+        } catch(IOException|GeneralSecurityException ignored){ /* 未预置有效站点时保留直连。 */ }
+        return new Direct(new PhoneKeys(this),action->ui.post(action),site);
+    }
     protected Capture createCapture() { return new AudioInput(); }
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -105,8 +126,11 @@ public class MainActivity extends Activity implements Phone.UI {
         if(link instanceof Direct){
             Direct direct=(Direct)link;
             SharedPreferences prefs=getPreferences(MODE_PRIVATE);
-            if(direct.paired() && direct.binding().equals(prefs.getString("routePeer","")) &&
-               prefs.getBoolean("useRemote",false) && !direct.route(prefs.getString("remote",""))) enableResume(false);
+            if(direct.paired() && direct.binding().equals(prefs.getString("routePeer",""))){
+                if(prefs.getBoolean("useRelay",false)){
+                    if(!direct.route(Direct.RELAY)) enableResume(false);
+                } else if(prefs.getBoolean("useRemote",false) && !direct.route(prefs.getString("remote",""))) enableResume(false);
+            }
         }
         phone.attach();
         if(Build.VERSION.SDK_INT>=33) {
@@ -259,8 +283,12 @@ public class MainActivity extends Activity implements Phone.UI {
         if(phone.status==Link.Status.READY){
             retries=0;
             if(!sticky && link instanceof Direct) enableResume(true);
-        } else if(foreground && sticky && link instanceof Direct && phone.status==Link.Status.OFFLINE && retries<3){
-            ui.postDelayed(reconnect,1200L<<retries++);
+        } else if(foreground && sticky && link instanceof Direct && phone.status==Link.Status.OFFLINE){
+            boolean relay=Direct.RELAY.equals(((Direct)link).route());
+            if(retries<3 || relay){
+                ui.postDelayed(reconnect,1200L<<retries);
+                retries=Math.min(retries+1,5);
+            }
         }
         if(tapUntil!=0) home.post(this::finishTap);
         if(sheet!=null && sheet.isShowing() && pairing!=null) refreshPairing();
@@ -336,6 +364,7 @@ public class MainActivity extends Activity implements Phone.UI {
         }))) cancelImage("无法读取图片，请稍后再试");
     }
     void sendClipboard() {
+        if(link.voiceOnly()){ notice("远程仅支持听写，不读取剪贴板"); return; }
         if(!foreground || phone.mode!=Phone.Mode.IDLE || !phone.available()) return;
         try {
             ClipData clip=getSystemService(ClipboardManager.class).getPrimaryClip();
@@ -467,7 +496,8 @@ public class MainActivity extends Activity implements Phone.UI {
         getPreferences(MODE_PRIVATE).edit().putBoolean("resume",on).apply();
     }
     private void saveRoute(Direct direct,String destination,boolean forget){
-        if(!direct.paired() || (!destination.isEmpty() && !Wire.validRoute(destination))){
+        boolean relay=Direct.RELAY.equals(destination);
+        if(!direct.paired() || (relay ? !direct.canRelay() : !destination.isEmpty() && !Wire.validRoute(destination))){
             notice("请输入域名或 IPv4 地址，端口范围为 1 至 65535");return;
         }
         if(!foreground || phone.busy() || phone.mode==Phone.Mode.RECORDING || !unlocked()) return;
@@ -478,8 +508,11 @@ public class MainActivity extends Activity implements Phone.UI {
         if(!direct.route(destination)){ notice("线路未更改");return; }
         SharedPreferences.Editor prefs=getPreferences(MODE_PRIVATE).edit();
         if(forget) prefs.remove("remote").remove("routePeer");
-        else if(!destination.isEmpty()) prefs.putString("remote",destination).putString("routePeer",direct.binding());
-        prefs.putBoolean("useRemote",!destination.isEmpty()).apply();
+        else if(!destination.isEmpty()){
+            prefs.putString("routePeer",direct.binding());
+            if(!relay) prefs.putString("remote",destination);
+        }
+        prefs.putBoolean("useRelay",relay).putBoolean("useRemote",!relay && !destination.isEmpty()).apply();
         enableResume(reconnectNow);
         retries=0;
         if(reconnectNow) direct.connect(null);
@@ -519,10 +552,24 @@ public class MainActivity extends Activity implements Phone.UI {
         String[] pair=Wire.validRoute(saved)?saved.split(":"):new String[]{"","38919"};
         LinearLayout column=new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
-        boolean remote=!direct.route().isEmpty();
-        column.addView(text("当前使用"+(remote?"自管远程":"同网直连")+"，始终核验已配对 Mac。",14,true));
-        row(column,action("同网直连",!editing,()->saveRoute(direct,"",false)),
-                action("自管远程",editing,()->routes(direct,true)));
+        boolean relay=Direct.RELAY.equals(direct.route());
+        column.addView(text("当前使用"+direct.routeName()+"，始终核验已配对 Mac。",14,true));
+        TextView local=action("同网直连",direct.route().isEmpty() && !editing,()->saveRoute(direct,"",false));
+        String hint;
+        if(direct.canRelay()){
+            row(column,local,action("切换到跨网",relay && !editing,()->saveRoute(direct,Direct.RELAY,false)));
+            hint="请在 Mac 同时切换到跨网。远程只提供听写和投递。";
+        } else {
+            row(column,local);
+            hint=direct.hasSite()?"先同网连接一次预置相同站点的 Mac，再切换跨网。":"本版未配置跨网服务";
+        }
+        TextView siteNote=text(hint,13,true);
+        siteNote.setPadding(0,dp(7),0,dp(8));
+        column.addView(siteNote);
+        row(column,action("自管远程",editing,()->routes(direct,true)));
+        TextView forwarding=text("已有转发地址才用",13,true);
+        forwarding.setPadding(0,dp(7),0,0);
+        column.addView(forwarding);
         if(editing){
             TextView note=text("填写自管主机的域名或 IPv4 地址及数据端口。",13,true);
             note.setPadding(0,dp(18),0,dp(6));
@@ -550,9 +597,9 @@ public class MainActivity extends Activity implements Phone.UI {
         }
         if(direct==null) return;
         if(direct.paired()){
-            statusText.setText((direct.route().isEmpty()?"同网直连":"自管远程")+" · "+statusText.getText());
+            statusText.setText(direct.routeName()+(direct.voiceOnly()?" · 仅听写":"")+" · "+statusText.getText());
             statusText.setPadding(0,0,0,dp(6));
-            row(pairing,action("连接线路",false,()->routes(direct,!direct.route().isEmpty())));
+            row(pairing,action("连接线路",false,()->routes(direct,Wire.validRoute(direct.route()))));
         }
         switch(phone.status){
             case UNPAIRED:
@@ -575,7 +622,7 @@ public class MainActivity extends Activity implements Phone.UI {
                     pairing.removeAllViews();
                     row(pairing,action("保留",false,this::refreshPairing),action("确认解除",true,()->{
                         enableResume(false);
-                        try { direct.forget(); getPreferences(MODE_PRIVATE).edit().remove("remote").remove("routePeer").remove("useRemote").apply(); }catch(RuntimeException error){notice("未能解除，请重试");}
+                        try { direct.forget(); getPreferences(MODE_PRIVATE).edit().remove("remote").remove("routePeer").remove("useRemote").remove("useRelay").apply(); }catch(RuntimeException error){notice("未能解除，请重试");}
                     }));
                 }));
         }
@@ -611,20 +658,12 @@ public class MainActivity extends Activity implements Phone.UI {
         sound.setMinHeight(dp(48));
         sound.setTextColor(home.glass.ink());
         sound.setChecked(soundEnabled);
-        TextView sample=action("试听",false,()->{
-            if(soundEnabled && foreground && unlocked() && !phone.busy() && phone.mode!=Phone.Mode.RECORDING)
-                cues.play(link.engine()==Link.Engine.LOCAL?Phone.Cue.LOCAL:Phone.Cue.START);
-        });
-        sample.setEnabled(soundEnabled);
         sound.setOnCheckedChangeListener((button,on)->{
             getPreferences(MODE_PRIVATE).edit().putBoolean("sounds",on).apply();
             soundEnabled=on;
             if(on) cues.prepare(); else cues.close();
-            sample.setEnabled(on);
-            sample.setAlpha(on?1:.48f);
         });
-        sample.setAlpha(soundEnabled?1:.48f);
-        row(column,sound,sample);
+        column.addView(sound);
         Switch floating=new Switch(this);
         floating.setText("悬浮语音键");
         floating.setTextColor(home.glass.ink());

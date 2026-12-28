@@ -86,6 +86,15 @@ enum Check {
         keys.begin()
         try require(keys.space() == [.pause,.drain,.polish] && keys.space().isEmpty &&
                     keys.down(9.3).isEmpty && keys.up(9.5).isEmpty && keys.expire(10).isEmpty, "空格只整理一次，不投原文或重开")
+        for i in 1...30 {
+            let stop = Double(i * 3 + 10)
+            keys.complete(now:stop+0.8,stopped:stop)
+            try require(keys.down(stop+0.81).isEmpty && keys.up(stop+0.9) == [.start] &&
+                        keys.down(stop+1) == [.pause] && keys.up(stop+1.1) == [.drain,.raw],
+                        "慢回执后独立按键立即可用")
+        }
+        keys.complete(now:110.1,stopped:110)
+        try require(keys.down(110.2).isEmpty && keys.up(110.25).isEmpty,"快速收尾仍防余击")
         func enabled(_ key:String) -> Bool {
             guard let value = Bundle.main.object(forInfoDictionaryKey:key) as? NSNumber else { return false }
             return CFGetTypeID(value) == CFBooleanGetTypeID() && value.boolValue
@@ -113,6 +122,12 @@ enum Check {
         }
         try require((9...11).contains(HUD.shakeOffset(at:0.035)) && HUD.shakeOffset(at:0.105) < -6 &&
                     HUD.shakeOffset(at:0.35) == 0 && HUD.shakeOffset(at:1) == 0, "有稿未直写提示短震并归位")
+        try require(PhoneBridge.remoteAllows(["start","id"],hasDraft:false) &&
+                    PhoneBridge.remoteAllows(["send","id","EDITED"],hasDraft:true) &&
+                    !PhoneBridge.remoteAllows(["send","id","EDITED"],hasDraft:false) &&
+                    !PhoneBridge.remoteAllows(["send","id","CLIPBOARD"],hasDraft:true) &&
+                    !PhoneBridge.remoteAllows(["pad","COPY","0","0"],hasDraft:true) &&
+                    !PhoneBridge.remoteAllows(["image-begin","id"],hasDraft:true),"跨网只允许听写和同会话成稿")
         try require(PhoneBridge.receipt(.uncertainCopied) == ("UNKNOWN","MAC_CLIPBOARD") &&
                     PhoneBridge.receipt(.stored) == ("REFUSED","MAC_DRAFT"), "旧状态头与备板归属")
         for first in [true, false] {
@@ -227,21 +242,22 @@ enum Check {
             quiet.volume(0.15, at: now); quiet.tick(now)
             loud.volume(0.85, at: now); loud.tick(now)
         }
-        let bars = loud.barHeights(count: 31)
-        try require(bars[15] > quiet.barHeights(count:31)[15] && bars.allSatisfy { $0 == bars[15] },
-                    "相同短窗电平不生成固定锥形，轻重有别")
+        let bars = loud.barHeights()
+        try require(bars.count == 21 && bars[10] > quiet.barHeights()[10] && bars.allSatisfy { $0 == bars[10] },
+                    "等幅真实短窗不叠固定锥形，轻重有别")
         var transient = Flow()
         transient.volume([0.08,0.95,0.08],at:0.024)
-        transient.volume([0.08,0.08],at:0.040)
-        transient.tick(0.045)
-        let pulse = transient.barHeights(count:27)
-        let reduced = transient.barHeights(count:27,reduceMotion:true)
-        let peak = pulse.count-4
-        try require(pulse[peak] > pulse[peak+1] && pulse[peak] > pulse[3] && pulse[peak] > reduced[peak] &&
-                    pulse.max()! < 32, "两次刷新间的短峰只出现在原时间位置，减动时平滑响应")
-        transient.volume([0,0],at:0.056)
-        let shifted = transient.barHeights(count:27)
-        try require(shifted[peak-2] == pulse[peak] && shifted[peak] < pulse[peak], "跨块按真实短窗平移")
+        transient.tick(0.025)
+        let pulse = transient.barHeights()
+        let reduced = transient.barHeights(reduceMotion:true)
+        try require(pulse[10] > pulse[9] && pulse[10] > reduced[10] && pulse[10] < 32,
+                    "中心保留 8 毫秒尖峰，减动时平滑响应")
+        for step in 1...10 {
+            transient.volume([0.08,0.08],at:0.024 + Double(step)*0.016)
+            let shifted = transient.barHeights()
+            try require(shifted[10-step] == pulse[10] && shifted[10+step] == pulse[10] && shifted[10] < pulse[10],
+                        "真实短峰每 16 毫秒向两侧各传播一柱")
+        }
         let accessible = Capsule(accessibility:.init(reduceMotion:true,reduceTransparency:true,increaseContrast:true))
         accessible.refresh(flow:quiet,elapsed:0,now:1,message:nil,verified:false)
         let light = accessible.subviews.last?.alphaValue
@@ -540,9 +556,23 @@ enum Check {
                     !String(decoding:encoded,as:UTF8.self).contains(dummyKey),"签名分项，偏好只存标记")
         print("PASS 北京双域名与旧配置授权 · 合成单密钥和异常剪辑 · 无联网或钥匙串操作")
         let id = UUID().uuidString
+        for (code,issue) in [("AccountOverdue",SpeechIssue.quota),("Throttling.RateQuota",.limited),
+                             ("AccessDenied",.access),("不回显",.service)] {
+            var rejected = Decoder(id:id)
+            let event = ["header":["task_id":id,"event":"task-failed","error_code":code,"error_message":"不回显"]]
+            do { _ = try rejected.decode(JSONSerialization.data(withJSONObject:event)); throw Notice("任务失败不能成功") }
+            catch let notice as Notice {
+                try require(notice.issue == issue && !notice.message.contains("不回显"),"任务失败分类不含服务原文")
+            }
+        }
         let run = try client.command("run-task", id)
         try require(run.contains("qwen-audio-3.1-asr-flash-streaming") && run.contains("heartbeat") &&
                     !run.contains("vocabulary") && !Bailian.valid("bad.example"), "千问协议和工作空间")
+        let native = try Bailian(workspace:"ws-local",key:"unused",hints:[],route:.message)
+        let startMessage = try native.command("run-task",id)
+        try require(startMessage.contains("qwen-audio-3.1-asr-flash-message") &&
+                    startMessage.contains("disfluency_removal_enabled") && startMessage.contains("intermediate_result_enabled") &&
+                    (try? Bailian(workspace:"",key:"unused",hints:[],route:.message)) == nil, "句末整理和中间结果必须开录前选择，拒绝空业务空间")
         let finish = try client.command("finish-task", id)
         try require(finish.contains(id) && finish.contains("finish-task"), "结束任务")
         func message(_ name: String, _ sentence: Object = [:]) throws -> Data {
@@ -560,10 +590,38 @@ enum Check {
         try require(try parser.decode(sentence(1, "天晴。", true)) == .update("天晴。"), "修订")
         try require(try parser.decode(sentence(1, "天晴。", true)) == .ignored, "重复定稿")
         _ = try parser.decode(sentence(2, "尾"))
+        var cleared = parser
+        _ = try cleared.decode(sentence(2,""))
+        try require((try? cleared.decode(message("task-finished"))) == nil,"清空非空预览不等于尾句确认")
         var partial = parser
         try require((try? partial.decode(message("task-finished"))) == nil, "未确认尾句不可成功")
         _ = try parser.decode(sentence(2, "尾句。", true))
         try require(try parser.decode(message("task-finished")) == .finished("天晴。尾句。"), "最终原文")
+        var emptyBegin = Decoder(id:id)
+        _ = try emptyBegin.decode(message("task-started"))
+        _ = try emptyBegin.decode(sentence(1,"天晴。",true))
+        _ = try emptyBegin.decode(message("result-generated",["sentence_id":2,"sentence_begin":true,"text":""]))
+        try require(try emptyBegin.decode(message("task-finished")) == .finished("天晴。"),"无字起句不丢前文")
+        var whole = Bailian.Recording()
+        try whole.append(Data([0,0]))
+        try require((try? whole.encoded()) == nil,"全零输入不能请求整段服务")
+        try whole.append(Data([1,0]))
+        let wav = Data(base64Encoded:try whole.encoded())
+        try require(wav?.count == 48 && wav?.suffix(4) == Data([0,0,1,0]),"短句保留头尾全部样本")
+        try whole.append(Data(repeating:0,count:Bailian.Recording.maxPCM-4))
+        let limit = try whole.encoded().utf8.count
+        try require(limit == 9_999_996 && (try? whole.append(Data([1,0]))) == nil,"按实际编码长度拒绝超限，不拆包")
+        var reply = Bailian.WholeReply()
+        let delta = #"data: {"choices":[{"delta":{"content":"别动"},"finish_reason":null}]}"#
+        _ = try reply.consume(delta)
+        var broken = reply
+        for bad in ["data: [DONE]",#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#] {
+            do { _ = try broken.consume(bad); throw Notice("不能接受截断") }
+            catch let notice as Notice { try require(notice.issue == .incomplete,"整段截断拒写") }
+        }
+        _ = try reply.consume(#"data: {"choices":[{"delta":{"content":"正文"},"finish_reason":"stop"}]}"#)
+        try require(try reply.consume("data: [DONE]") == "别动正文" && Draft("别动正文",finalOnly:true).original == nil,
+                    "完整成稿不伪造原稿")
         var billed = Decoder(id:id)
         _ = try billed.decode(message("task-started"))
         _ = try billed.decode(sentence(1,"晴。",true))
@@ -874,11 +932,20 @@ enum Check {
         options.hasSavedKey = true
         try require(!options.needsSetup, "已配置千问安静启动")
         let pane = SettingsPane(Options(), preview: true)
-        var clicks = 0
-        pane.trySample = { clicks += 1 }
-        let button = pane.content.subviews.compactMap { $0 as? NSButton }.first { $0.title == "试用合成短句" }
-        if let button { button.sendAction(button.action, to: button.target) }
-        try require(clicks == 1, "设置页试用按钮可达")
+        for (model,title) in [(VoiceRoute.streaming,"Streaming"),(.message,"Message"),(.omni,"Omni")] {
+            try require(SettingsPane.checkStamp(route:model,speech:true,time:"12:30") == title+" · 12:30" &&
+                        SettingsPane.checkStamp(route:model,speech:false,time:"12:30") == "Qwen Flash · 12:30",
+                        "两项检测分别显示完整短名和时间")
+        }
+        let faults = [SpeechIssue.monitor,.empty,.network,.handshake].reduce([FaultStamp]()) { FaultStamp.adding($1,to:$0) }
+        let restored = try JSONDecoder().decode([FaultStamp].self,from:JSONEncoder().encode(faults))
+        try require(restored.map(\.issue) == [.handshake,.network,.empty],"故障只保留最近三次")
+        pane.showFaults(restored)
+        var clears = 0
+        pane.clearFaults = { clears += 1 }
+        let history = pane.content.subviews.compactMap { $0 as? NSPopUpButton }.first { $0.itemTitles.contains("清空本机故障记录") }
+        if let menu = history?.menu { menu.performActionForItem(at:menu.numberOfItems-1) }
+        try require(clears == 1,"本机故障可清空")
         let controls = pane.content.subviews.flatMap(\.subviews)
         guard let box = controls.compactMap({ $0 as? NSButton }).first(where:{ $0.title == "启用全局按键" }),
               let service = controls.compactMap({ $0 as? NSPopUpButton }).first(where:{ $0.itemTitles.contains("Apple 本机中文 · 离线") })
@@ -999,7 +1066,7 @@ enum Check {
         try require(try feed(.keyDown,49,repeated:true) && feed(.keyUp,49) && signals == [.space] &&
                     !feed(.keyDown,49) && !feed(.keyUp,49), "一次空格只触发一次整理，后续打字放行")
         print("PASS 开关即时响应 · 失败回退 · 保留待保存编辑和回执 · 漏松键恢复 · 独立空格")
-        print("PASS 首用分流 · 试用按钮 · CGEvent 隔离构造与解析，无监听或投递")
+        print("PASS 首用分流 · 故障清空 · CGEvent 隔离构造与解析，无监听或投递")
     }
 
     static func capture(_ input: PCM) async throws -> PCM {

@@ -413,7 +413,7 @@ final class Home extends FrameLayout {
             float phase=motion.frame(now,reduced);
             if(waiting!=motion.waiting(now)){
                 waiting=!waiting;
-                voice.setStateDescription(waiting?"等待转写":"收音中");
+                voice.setStateDescription(waiting?"收音中，等待成稿":"收音中");
             }
             float strength=reduced?.36f:.17f*motion.breathe(now)+.38f*motion.wave[6]+.41f*motion.energy;
             rim.draw(c,glass,getWidth(),getHeight(),corner,phase,strength,motion.energy);
@@ -425,7 +425,7 @@ final class Home extends FrameLayout {
                     label(c,sign<0?"编辑":"润色",cx,cy,14,glass.ink());
                 }
             } else if(waiting && !lookback){
-                label(c,"等待转写",waitX,waitY,14,Glass.alpha(glass.ink(),180));
+                label(c,phone.text.isEmpty()?"正在收音":"等待转写",waitX,waitY,14,Glass.alpha(glass.ink(),180));
             }
             float cx=x+dragX*.46f,cy=y+dragY*.46f;
             glass.fill(glass.dark?0x19ffffff:0x50ffffff);

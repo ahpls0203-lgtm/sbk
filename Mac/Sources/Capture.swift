@@ -91,7 +91,9 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
             self.output.setSampleBufferDelegate(nil, queue: nil)
         }
     }
-    private func fail(_ message: String) { channel.continuation.finish(throwing: Notice(message)) }
+    private func fail(_ message: String, issue: SpeechIssue = .unavailable) {
+        channel.continuation.finish(throwing: Notice(message,issue:issue))
+    }
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard accepting else { return }
         let count = CMSampleBufferGetNumSamples(sample)
@@ -109,7 +111,7 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
         // 先提交整块 PCM，再通知界面开录，提示音不混入识别通道。
         guard case .enqueued = channel.continuation.yield(buffer) else {
             accepting = false
-            fail("转写积压，声音不完整")
+            fail("转写积压，声音不完整",issue:.backlog)
             return
         }
         onWindows?(meter.windows(buffer),ProcessInfo.processInfo.systemUptime)

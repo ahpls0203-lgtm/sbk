@@ -15,6 +15,11 @@ final class PhoneBridge {
     var pointer: (String,Double,Double) -> Bool = { _,_,_ in false }
     var release: () -> Void = {}
     var report: (String,Draft?) -> Void = { _,_ in }
+    enum Feedback {
+        case start, audio(AVAudioPCMBuffer), transcript(String), draining, prepared, working
+        case delivered(Outcome), failed, cancelled, disconnected
+    }
+    var feedback:(Feedback) -> Void = { _ in }
     var usage: (String,Double) -> Void = { _,_ in }
     private weak var server: DirectServer?
     private var used = Set<UUID>()
@@ -26,10 +31,13 @@ final class PhoneBridge {
     private var draining = false
     private var latest = ""
     private var original = ""
+    private var finalOnly = false
     private var version: Int?
     private var sequence = 0
     private var idle: Task<Void,Never>?
     private var writing = false
+    private var endIntent = ""
+    private var returning:Task<Void,Never>?
     var active: Bool { current != nil }
 
     func bind(_ server: DirectServer) {
@@ -56,16 +64,22 @@ final class PhoneBridge {
         release()
         let partial = latest.isEmpty ? nil : Draft(latest, partial:true)
         let unknown = writing
-        let busy = active
+        let busy = active || returning != nil
+        returning?.cancel()
+        returning = nil
         clear()
         original = ""
         version = nil
-        if busy { report(unknown ? "手机断开 · 写入结果未核验，不重试" : "手机断开 · 本次已中止",partial) }
+        if busy {
+            feedback(unknown ? .delivered(.uncertain) : .disconnected)
+            report(unknown ? "手机断开 · 写入结果未核验，不重试" : "手机断开 · 本次已中止",partial)
+        }
     }
     private func failed(_ id: String, reason:String? = nil) {
         if id == current {
             let partial = latest.isEmpty ? nil : Draft(latest, partial:true)
             clear()
+            feedback(.failed)
             report(reason ?? "手机处理未完成 · 未写入",partial)
         }
         server?.send("fail " + id)
@@ -77,8 +91,18 @@ final class PhoneBridge {
             if !Task.isCancelled, self?.current == id { self?.failed(id) }
         }
     }
+    // 跨网只开放本连接听写及其后续投递。再由原协议验证票号、顺序和正文。
+    nonisolated static func remoteAllows(_ fields:[String], hasDraft:Bool) -> Bool {
+        switch fields.first {
+        case "start","audio","finish","cancel": return true
+        case "polish": return hasDraft
+        case "send": return hasDraft && fields.count == 3 && ["ORIGINAL","EDITED","REFINED"].contains(fields[2])
+        default: return false
+        }
+    }
     private func handle(_ frame: PhoneFrame) -> Bool {
         let f = frame.fields, body = frame.body
+        if server?.remote == true, !Self.remoteAllows(f,hasDraft:!original.isEmpty) { return false }
         if f.count == 4, f[0] == "pad", body.isEmpty {
             guard ["MOVE","LEFT_CLICK","RIGHT_CLICK","DOWN","UP","SCROLL","BACKSPACE","COPY","PASTE","RELEASE_ALL"].contains(f[1]),
                   let x = Double(f[2]), let y = Double(f[3]), x.isFinite, y.isFinite,
@@ -90,7 +114,7 @@ final class PhoneBridge {
         guard f.count >= 2, let uuid = UUID(uuidString:f[1]) else { return false }
         let id = f[1]
         if f[0] == "cancel", f.count == 2, body.isEmpty {
-            if id == current, !writing { clear(); report("手机已取消",nil) }
+            if id == current, !writing { clear(); feedback(.cancelled); report("手机已取消",nil) }
             return true
         }
         if ["image","image-check","image-commit"].contains(f[0]) {
@@ -102,9 +126,11 @@ final class PhoneBridge {
             guard f.count == 3, let sink = audio, !draining, Int(f[2]) == next,
                   available() else { return false }
             if f[0] == "finish" {
-                guard body.isEmpty else { return false }
+                endIntent = String(decoding:body,as:UTF8.self)
+                guard ["","ORIGINAL","EDIT","POLISH"].contains(endIntent) else { return false }
                 guard samples > 0 else { failed(id); return true }
                 draining = true
+                feedback(.draining)
                 sink.finish()
                 timeout(id,25)
             } else {
@@ -116,6 +142,7 @@ final class PhoneBridge {
                 guard case .enqueued = sink.yield(block) else { failed(id); return true }
                 next += 1
                 samples += body.count/2
+                feedback(.audio(block))
                 if next%10 == 1 { timeout(id,6) }
             }
             return true
@@ -123,6 +150,8 @@ final class PhoneBridge {
         guard used.count < 16384, used.insert(uuid).inserted else { return false }
         guard current == nil, available() else { failed(id); return true }
         release()
+        returning?.cancel()
+        returning = nil
         current = id
         if f[0] == "image-begin", f.count == 2, body.isEmpty {
             guard let initial = imageBoard() else { refuseImage(id); return true }
@@ -210,6 +239,8 @@ final class PhoneBridge {
         original = ""
         let pipe = PCM.makeStream(bufferingPolicy:.bufferingOldest(250))
         audio = pipe.continuation
+        finalOnly = false
+        feedback(.start)
         report("手机听写中",nil)
         timeout(id,6)
         task = Task { [self] in
@@ -218,32 +249,50 @@ final class PhoneBridge {
                 let update: Update = { [weak self] value in
                     guard let self, self.current == id, self.latest != value else { return }
                     self.latest = value
+                    self.feedback(.transcript(value))
                     self.sequence += 1
                     self.server?.send("part \(id) \(self.sequence)",body:Data(value.utf8))
                 }
                 let value: String
-                if let cloud = try await authorizedModel(id) { value = try await cloud.recognize(pipe.stream, update:update) }
+                if let cloud = try await authorizedModel(id) {
+                    finalOnly = cloud.route.onlyFinal
+                    value = try await cloud.recognize(pipe.stream, update:update)
+                }
                 else { value = try await LocalSpeech.recognize(pipe.stream, update:update) }
                 guard id == current else { return }
                 guard draining, !value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { failed(id); return }
                 original = value
                 usage(value,Double(samples)/16000)
                 clear()
-                report("已回传手机 · 待确认",Draft(value))
+                // 直接投递或润色还会接着发一帧。往返期间维持收尾，旧客户端也不闪暂存。
+                if endIntent == "EDIT" { feedback(.prepared) }
+                else {
+                    let delay = endIntent.isEmpty ? 850 : 3000
+                    returning = Task { [weak self] in
+                        try? await Task.sleep(for:.milliseconds(delay))
+                        guard let self, !Task.isCancelled else { return }
+                        returning = nil
+                        feedback(.prepared)
+                    }
+                }
+                report(endIntent == "EDIT" ? "已回传手机 · 待确认" : "已回传手机 · 等待指令",Draft(value,finalOnly:finalOnly))
                 server?.send("final \(id) \(sequence+1)",body:Data(value.utf8))
             } catch { if id == current { failed(id) } }
         }
     }
     private func polish(_ id: String,_ text: String) {
+        feedback(.working)
         timeout(id,25)
         task = Task { [self] in
             do {
                 try Task.checkCancellation()
                 let value: String
-                if let cloud = try await authorizedModel(id) { value = try await cloud.polish(text) }
+                if finalOnly { value = text }
+                else if let cloud = try await authorizedModel(id) { value = try await cloud.polish(text) }
                 else { value = try Refine.local(text) }
                 guard current == id else { return }
                 clear()
+                feedback(.prepared)
                 report(value==text ? "手机稿已检查，无需改动" : "已回传手机预览",nil)
                 server?.send("polished \(id)",body:Data(value.utf8))
             } catch { if current == id { failed(id) } }
@@ -251,8 +300,9 @@ final class PhoneBridge {
     }
     private func write(_ id: String,_ text: String,clipboard: Bool) {
         let expected = clipboard ? board() : (version ?? board())
-        var draft = Draft(clipboard || original.isEmpty ? text : original)
+        var draft = Draft(clipboard || original.isEmpty ? text : original,finalOnly:!clipboard && finalOnly)
         draft.text = text
+        feedback(.working)
         report("手机成稿 · 核验写入",draft)
         task = Task { [self] in
             guard current == id else { return }
@@ -263,6 +313,7 @@ final class PhoneBridge {
             let (receipt,detail) = Self.receipt(result)
             clear()
             if !clipboard { original = ""; version = nil }
+            feedback(.delivered(result))
             report(result.explanation,nil)
             server?.send("receipt \(id) \(receipt)",body:Data(detail.utf8))
         }

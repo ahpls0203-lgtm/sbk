@@ -14,6 +14,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
     private lazy var phone = PhonePane(session)
     private var demo: Task<Void, Never>?
     private var settings: SettingsPane?
+    private var faults = [FaultStamp]()
+    private func storeFaults(_ items:[FaultStamp]) {
+        guard live else { return }
+        faults = items
+        if items.isEmpty { UserDefaults.standard.removeObject(forKey:"recentFaults") }
+        else if let data = try? JSONEncoder().encode(items) { UserDefaults.standard.set(data,forKey:"recentFaults") }
+        settings?.showFaults(items)
+    }
     private let mode = LaunchMode(CommandLine.arguments)
     private let gate = InstanceGate(identifier:InstanceGate.product)
     private var conflict: Conflict?
@@ -52,6 +60,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
         if mode == .normal {
             guard gate.begin() else { pauseForConflict(); return }
             gate.interrupted = { [weak self] in self?.pauseForConflict() }
+            if let data = UserDefaults.standard.data(forKey:"recentFaults"),
+               let stored = try? JSONDecoder().decode([FaultStamp].self,from:data) {
+                faults = Array(stored.prefix(3))
+            }
+            session.onFault = { [weak self] issue in
+                guard let self else { return }
+                self.storeFaults(FaultStamp.adding(issue,to:self.faults))
+            }
             session.allowed = { [weak self] in self?.interactive == true }
             session.sound = { [weak self] cue in
                 guard let self else { return }
@@ -164,7 +180,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
             return
         default: return
         }
-        if session.blocked { phone.stop() }
+        if session.blocked { phone.locked() } else { phone.unlocked() }
     }
     private func refreshCloud() {
         guard interactive else { return }
@@ -224,13 +240,27 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
             if let draft = session.draft {
                 add(draft.partial ? "复制中断前的片段" : "重新复制上次成稿",#selector(copyDraft),enabled:idle)
                 menu.items.last?.image = NSImage(systemSymbolName:"doc.on.doc",accessibilityDescription:nil)
-                if draft.original != draft.text { add("复制上次识别原文",#selector(copyOriginal),enabled:idle) }
             }
-            if !demoOpen, !session.receipts.isEmpty {
+            if !demoOpen, !session.receipts.isEmpty || session.draft != nil || !configured.terms.isEmpty {
                 let recent = NSMenu(title:"最近听写回执")
                 recent.autoenablesItems = false
                 for receipt in session.receipts {
                     recent.addItem(withTitle:receipt.label,action:nil,keyEquivalent:"").isEnabled = false
+                }
+                if !session.receipts.isEmpty && (session.draft != nil || !configured.terms.isEmpty) { recent.addItem(.separator()) }
+                func action(_ title:String, _ selector:Selector) {
+                    let item = recent.addItem(withTitle:title,action:selector,keyEquivalent:"")
+                    item.target = self
+                    item.isEnabled = idle
+                }
+                if let draft = session.draft {
+                    if let original = draft.original, original != draft.text { action("复制上次识别原文",#selector(copyOriginal)) }
+                    action("清除暂存稿",#selector(forget))
+                }
+                if let term = Self.termItem(configured.terms) {
+                    term.target = self
+                    term.isEnabled = idle
+                    recent.addItem(term)
                 }
                 let item = NSMenuItem(title:recent.title,action:nil,keyEquivalent:"")
                 item.submenu = recent
@@ -249,9 +279,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
             } else if session.running {
                 add("本次听写    " + session.recordingClock)
                 durationItem = menu.items.last
-                add("停止并写入原文", #selector(stop), enabled: session.recording)
-                add(configured.cloud && configured.localRefine ? "停止并在本机整理写入" : "停止并润色写入",
-                    #selector(refine), enabled: session.recording)
+                add(configured.route.onlyFinal ? "停止并写入成稿" : "停止并写入原文", #selector(stop), enabled: session.recording)
+                if !configured.route.onlyFinal {
+                    add(configured.localRefine ? "停止并在本机整理" : "停止并用千问润色", #selector(refine),enabled:session.recording)
+                }
                 add("取消本次听写", #selector(cancel))
             } else {
                 add("开始听写", #selector(start), enabled: idle)
@@ -259,28 +290,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
                 let toggleTitle = session.keys.active ? "暂停全局按键" : configured.listen ? "停止自动恢复全局按键" : "启用全局按键"
                 add(toggleTitle, #selector(toggle), enabled: idle)
             }
-            if configured.cloud {
-                add("录音时按空格用本机整理", #selector(toggleLocalDoubleTap),
-                    enabled: idle && !session.blocked && !session.preparing)
-                menu.items.last?.state = configured.localRefine ? .on : .off
-                menu.items.last?.toolTip = "保留千问语音识别。勾选后，Mac 空格在本机去口头语、整理重复和标点。手机不变。"
-            }
-            if session.draft != nil || !configured.terms.isEmpty { menu.addItem(.separator()) }
-            if session.draft != nil { add("清除暂存稿",#selector(forget),enabled:idle) }
-            if let item = Self.termItem(configured.terms) {
-                item.target = self
-                item.isEnabled = idle
-                menu.addItem(item)
-            }
             menu.addItem(.separator())
-            var usage = configured.usage
-            usage.add(text: "", duration: 0)
-            add(usage.caption)
-            menu.items.last?.toolTip = "只按完整令牌回执估算北京原价，不含折扣、缓存及缺失或中断请求，实际以账单为准。"
             add(phone.title, #selector(showPhone), enabled: !demoOpen && (!session.running || phone.isOn))
             add("设置…", #selector(showSettings), key: ",", enabled: idle)
         }
-        add("本机合成短句演示", #selector(showDemo), enabled: !session.running && demo == nil && !phone.active)
         menu.addItem(.separator())
         add("退出 " + InstanceGate.displayName, #selector(quit), key: "q")
     }
@@ -293,16 +306,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
     @objc private func unlockCloud() { if interactive { session.unlockCloud(start:false) } }
     @objc private func stop() { if interactive { session.stop(polished: false) } }
     @objc private func refine() { if interactive { session.stop(polished: true) } }
-    @objc private func toggleLocalDoubleTap() {
-        _ = changeLocal(!session.options.localRefine)
-    }
-    private func changeLocal(_ selected:Bool) -> Bool {
-        guard interactive, !session.running, !session.preparing, !phone.active, session.options.cloud else { return false }
-        session.options.localDoubleTap = selected
+    private func changeSpace(_ enabled:Bool) -> Bool {
+        guard interactive, !session.running, !phone.active else { return false }
+        session.options.spaceEnabled = enabled
         session.options.save()
-        settings?.reflectLocal(selected)
-        session.message = session.options.localRefine ? "千问识别 · 空格本机整理" : "千问识别 · 空格千问润色"
-        updateIcon()
         return true
     }
     @objc private func cancel() { if interactive { session.cancel() } }
@@ -361,7 +368,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
         session.learning.stop()
         if settings == nil {
             let pane = SettingsPane(session.options)
-            pane.trySample = { [weak self] in self?.showDemo() }
+            pane.showFaults(faults)
+            pane.clearFaults = { [weak self] in self?.storeFaults([]) }
             pane.canSave = { [weak self] in
                 guard let self else { return false }
                 return self.interactive && !self.session.running && !self.phone.active
@@ -369,17 +377,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
             pane.changeListening = { [weak self] enabled in
                 self?.session.changeListening(enabled) ?? (false,"全局按键未启用")
             }
-            pane.changeLocal = { [weak self] selected in self?.changeLocal(selected) == true }
+            pane.changeSpace = { [weak self] enabled in self?.changeSpace(enabled) == true }
+            pane.checkClient = { [weak self] route,space,key in
+                guard let self else { throw CancellationError() }
+                return try self.session.sampleClient(route,space,key)
+            }
             pane.changeSound = { [weak self] enabled in
                 guard let self, self.interactive, !self.session.running, !self.phone.active else { return false }
                 self.session.options.soundEnabled = enabled
                 self.session.options.save()
                 if !enabled { self.sounds.stop() }
                 return true
-            }
-            pane.playSample = { [weak self] cue in
-                guard let self, self.interactive, !self.session.running, !self.phone.active, self.session.options.soundsOn else { return }
-                self.sounds.play(cue)
             }
             pane.apply = { [weak self] options in
                 guard let self, self.interactive, !self.session.running, !self.phone.active else { return nil }
@@ -389,7 +397,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
                 next.terms = self.session.options.terms
                 next.usage = self.session.options.usage
                 next.listen = self.session.options.listen
-                next.localDoubleTap = self.session.options.localDoubleTap
+                next.spaceEnabled = self.session.options.spaceEnabled
                 next.soundEnabled = self.session.options.soundEnabled
                 let issue = self.session.listenerIssue
                 self.session.configure(next,persist:true)
@@ -491,7 +499,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
                     }
                 }
                 if check {
-                    try Check.require(menu.items.contains { $0.title == "本机合成短句演示" && $0.isEnabled } &&
+                    try Check.require(!menu.items.contains { $0.title.contains("演示") || $0.title.contains("试听") } &&
+                                      menu.items.contains { $0.title == "开始听写" && $0.isEnabled } &&
+                                      menu.items.contains { $0.title == "设置…" && $0.isEnabled } &&
                                       menu.items.contains { $0.title == "切换到本机中文" } &&
                                       !session.keys.active && !session.running && !session.allowed() &&
                                       !interactive && status == nil, "首用菜单与默认隔离")

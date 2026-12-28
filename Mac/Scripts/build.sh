@@ -14,6 +14,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 plutil -lint Info.plist
 cp Info.plist "$app/Contents/"
 cp ThirdPartyNotices.txt "$app/Contents/Resources/"
+python3 ../Remote/embed.py "$app/Contents/Resources"
 python3 Scripts/Tones.py --mac "$app/Contents/Resources/Tones"
 # 访达使用浅色原件，设置窗口按自身外观选图。不在打包时重绘。
 cp -X Resources/VoicePen.icns Resources/VoicePenDark.icns "$app/Contents/Resources/"

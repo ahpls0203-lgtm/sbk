@@ -25,11 +25,11 @@ enum Outcome: Equatable {
 }
 
 struct Draft {
-    let original: String
+    let original: String?
     var text: String
     var partial = false
-    init(_ text: String, partial: Bool = false) {
-        original = text
+    init(_ text: String, partial: Bool = false, finalOnly:Bool = false) {
+        original = finalOnly || partial ? nil : text
         self.text = text
         self.partial = partial
     }

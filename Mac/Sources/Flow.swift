@@ -96,18 +96,20 @@ struct Flow {
         speed += (goal - speed) * (1 - exp(-dt / 0.065))
         phase = (phase + speed * dt).truncatingRemainder(dividingBy: 1)
     }
-    // 最右一列是最新短窗，左侧是过去的实际能量。减动时只做邻近短窗平均。
-    func barHeights(count: Int, reduceMotion: Bool = false) -> [Double] {
+    // 中心一对 8 ms 真采样窗取峰。每向外一柱后移两窗，短促音节不被刷新跳过。
+    func barHeights(count:Int = 21,reduceMotion:Bool = false) -> [Double] {
         guard count > 0 else { return [] }
         return (0..<count).map { index -> Double in
-            let position = max(0,wave.count-count+index)
-            var sample = wave[position]
+            let end = wave.count - 2 * abs(index-count/2)
+            guard end > 0 else { return 2 }
+            let pair = wave[max(0,end-2)..<end]
+            let sample:Double
             if reduceMotion {
-                let neighbors = wave[max(0,position-3)...min(wave.count-1,position+3)]
-                sample = neighbors.reduce(0,+)/Double(neighbors.count)
-            }
+                let adjacent = wave[max(0,end-5)..<min(wave.count,end+3)]
+                sample = adjacent.reduce(0,+) / Double(adjacent.count)
+            } else { sample = pair.max() ?? 0 }
             let amplitude = pow(max(0,min(1,(sample-0.012)/0.988)),0.8)
-            return 2.65 + 29 * amplitude
+            return 2 + 25 * amplitude
         }
     }
     func waiting(at now: Double) -> Bool {

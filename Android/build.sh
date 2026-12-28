@@ -14,6 +14,7 @@ trap 'rm -rf "$stage"' EXIT
 export TMPDIR="$stage" ANDROID_USER_HOME="$stage/preferences"
 mkdir -p "$stage"/{classes,gen,dex}
 cp -R assets "$stage/assets"
+python3 "$root/Remote/embed.py" "$stage/assets"
 python3 "$root/Mac/Scripts/Tones.py" "$stage/assets/Tones"
 # 保留五档浅深图标的原始 PNG，打包后仍可与定稿逐字节比对。
 "$tools/aapt2" compile --no-crunch --dir res -o "$stage/resources.zip"

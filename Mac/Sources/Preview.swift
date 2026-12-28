@@ -74,6 +74,9 @@ enum Preview {
             if now > 3.25, stalled.waiting(at: now) { break }
         }
         guard stalled.waiting(at: now) else { throw Notice("等待状态未触发") }
+        // 仅供离屏构图，各短窗依时间从外缘向中心排列。
+        recording.volume([0.09,0.13,0.32,0.40,0.22,0.27,0.16,0.21,0.63,0.49,0.45,
+                          0.36,0.23,0.28,0.44,0.59,0.71,0.87,0.35,0.40,0.56,0.63],at:now)
         for (name, flow) in [("录音", recording), ("等待", stalled)] {
             capsule.refresh(flow: flow, elapsed: now, now: now, message: nil, verified: false)
             try render(canvas, to: root.appendingPathComponent(name + ".png"))

@@ -12,7 +12,8 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
     public void feedback(Phone.Cue cue){feedback.add(cue);}
     Status state=Status.UNPAIRED;
     int starts, deliveries, polishes, pairing, finishes;
-    boolean active,visible;
+    boolean active,visible,remote;
+    public boolean voiceOnly(){ return remote; }
     int images,commits;
     public boolean imageAllowed(){return visible;}
     public boolean beginImage(String id){return true;}
@@ -134,6 +135,10 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
         check(!active && deliveries==4 && finishes==4,"切后台不录音不擅送");
         check(phone.beginImage()==null,"失焦拒绝单图");
         visible=true;
+        remote=true;
+        phone.pad();phone.clipboard("远程不提交");
+        check(phone.mode==Phone.Mode.IDLE && phone.beginImage()==null && deliveries==4,"跨网只开放听写");
+        remote=false;
         String photo=phone.beginImage();
         phone.background();phone.image(photo,new byte[]{1});
         check(images==0 && phone.mode==Phone.Mode.IDLE,"离开前台后拒绝迟到读取");
@@ -183,13 +188,23 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
         check(phone.review==Phone.Review.UNSENT && deliveries==sent+2,"未发送稿单独标注");
         check(Collections.frequency(feedback,Phone.Cue.VERIFIED)==2,"只有明确核验的编辑稿和剪贴文字响成功音");
         phone.close();
-        Motion flow=new Motion();
-        flow.audio(.6f,1000);flow.update("甲",1000);
-        float phase=flow.frame(1100);
+        Motion flow=new Motion(), baseline=new Motion(), speech=new Motion();
+        for(Motion replay:new Motion[]{flow,baseline,speech}) replay.audio(.6f,1000);
+        flow.update("甲",1000);baseline.update("甲",1000);
+        float firstPhase=flow.frame(1100), spoken=speech.frame(1100);
+        check(firstPhase==baseline.frame(1100) && firstPhase>spoken && speech.energy>0,"声音驱动整圈，首字加速");
         for(int i=2000;i<=6100;i+=100){
-            flow.audio(.5f,i);flow.update("甲。",i);flow.frame(i);
+            flow.audio(.5f,i);baseline.audio(.5f,i);speech.audio(.5f,i);
+            flow.update(i%300==0?"":i%300==100?"甲":"甲。",i);
+            check(flow.frame(i)==baseline.frame(i) && flow.energy==baseline.energy,"同声重放，重复标点和心跳不额外推动");
+            float next=speech.frame(i);
+            check(next!=spoken && speech.energy>0,"整段无中间稿仍随发声流动");
+            spoken=next;
         }
-        check(flow.waiting(6100) && flow.frame(6200)==phase,"重复不推动，持续有声无字等待");
+        float phase=flow.frame(6200);
+        check(flow.waiting(6100) && speech.waiting(6100) && phase==baseline.frame(6200),"持续有声无新增字等待");
+        speech.frame(6300);
+        check(speech.energy>0 && speech.frame(6500)==speech.frame(6600) && speech.energy==0,"停顿收光后不空转");
         check(flow.frame(8000)==phase && flow.breathe(8000)!=flow.breathe(9000),"静音原位呼吸");
         flow.update("甲乙",8100);
         float late=flow.frame(8150);
@@ -197,6 +212,7 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
         flow.update("甲",8550);flow.update("甲乙！",8680);
         check(flow.frame(8700)==late && flow.energy==0,"回退和补标点不续转");
         flow.update("甲乙丙",8900);
+        flow.audio(.7f,8950);
         check(flow.frame(8950,true)==late && flow.energy==0 && Motion.offset(35)>8 &&
               Motion.offset(105)<-5 && Motion.offset(350)==0,"减动静止与短震归位");
         System.out.println("PASS 未配对保护、终稿与回执、迟到事件、手工编辑、润色预览、剪贴直送、断线与后台释放、声波流光");

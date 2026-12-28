@@ -25,6 +25,13 @@ struct PeerIdentity: Codable {
     private let secret: Data
     private let certificate: Data
     var approved: Data?
+    // 只作中继相遇标识。撤销配对时与本应用的对端身份一并删除。
+    var route:String?
+    mutating func provisionRelay() throws {
+        guard approved != nil else { throw Notice("请先同网配对") }
+        if route == nil { route = try Data.randomBytes(32).wire64 }
+        guard let route, Data(wire64:route)?.count == 32 else { throw Notice("线路已失效，请重新配对") }
+    }
     var pin: Data { Data(SHA256.hash(data: certificate)) }
 
     init() throws {
@@ -77,14 +84,17 @@ struct PeerIdentity: Codable {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "local.sbk.VoicePen.phone",
          kSecAttrAccount as String: "direct"]
     }
-    static func load() throws -> PeerIdentity {
+    static func load(resuming:Bool = false) throws -> PeerIdentity {
         VaultLane.lock.lock()
         defer { VaultLane.lock.unlock() }
         var request = query
         request[kSecReturnData as String] = true
         var result: CFTypeRef?
+        let quiet = resuming ? SBKQuietBegin() : 0
+        guard quiet >= 0 else { throw Notice("配对身份尚未解锁") }
         let code = SecItemCopyMatching(request as CFDictionary, &result)
-        if code == errSecItemNotFound {
+        if resuming && !SBKQuietEnd(quiet) { throw Notice("请重新开启手机连接") }
+        if !resuming && code == errSecItemNotFound {
             let fresh = try PeerIdentity()
             try fresh.save()
             return fresh

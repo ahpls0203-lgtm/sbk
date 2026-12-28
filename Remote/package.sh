@@ -8,7 +8,7 @@ python3 - <<'PY'
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 target = Path('dist/言漾 VoxRipple-远程自管.zip')
-allowed = ['README.md','prepare.py']
+allowed = ['README.md','prepare.py','relay.py']
 with ZipFile(target,'w') as bundle:
     for name in allowed:
         path = Path(name)

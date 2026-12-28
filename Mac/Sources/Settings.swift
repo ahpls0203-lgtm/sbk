@@ -9,6 +9,7 @@ struct Options: Codable {
     private var savedAccounts:Set<String>?
     private enum CodingKeys:String,CodingKey {
         case legacyMarker = "hasSavedKey"
+        case onlineRoute, tidyOnStop, spaceEnabled
         case savedAccounts, cloud, cloudConfirmed, workspace, binding, listen, device, learning, shareHints, terms, usage, localDoubleTap, soundEnabled
     }
     var hasSavedKey:Bool {
@@ -29,9 +30,19 @@ struct Options: Codable {
     var localDoubleTap: Bool?
     var localRefine: Bool { !cloud || localDoubleTap != false }
     var soundEnabled: Bool?
+    var onlineRoute: VoiceRoute?
+    var tidyOnStop: Bool?
+    var spaceEnabled: Bool?
+    var route:VoiceRoute {
+        guard cloud else { return .local }
+        if let onlineRoute, onlineRoute != .local { return onlineRoute }
+        return .streaming
+    }
+    var tidy: Bool { !route.onlyFinal && tidyOnStop == true }
+    var space: Bool { spaceEnabled != false }
     var soundsOn: Bool { soundEnabled != false }
     var configured: Bool {
-        hasSavedKey && (workspace.isEmpty ? cloudConfirmed == true : Bailian.valid(workspace) && cloudConfirmed != false)
+        hasSavedKey && (workspace.isEmpty ? route != .message && cloudConfirmed == true : Bailian.valid(workspace) && cloudConfirmed != false)
     }
     var needsSetup: Bool { cloud && !configured }
     var workspace = ""
@@ -46,7 +57,14 @@ struct Options: Codable {
     var hints: [String] {
         learning && shareHints ? terms.filter(\.ready).map(\.correction) : []
     }
-    var service: String { cloud ? "千问 Streaming" : "本机中文" }
+    var service: String {
+        switch route {
+        case .streaming: return "千问 Streaming"
+        case .local: return "本机中文"
+        case .message: return "千问 Message"
+        case .omni: return "千问 Omni"
+        }
+    }
     static func load() -> Options {
         guard let data = UserDefaults.standard.data(forKey: "settings"),
               let options = try? JSONDecoder().decode(Options.self, from: data) else { return Options() }
@@ -80,7 +98,7 @@ private final class SettingsIcon: NSImageView {
 }
 
 @MainActor
-final class SettingsPane: NSObject, NSWindowDelegate {
+final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private let preview: Bool
     let content = Flipped(frame: NSMakeRect(0, 0, 468, 452))
     private var window: NSWindow?
@@ -93,11 +111,24 @@ final class SettingsPane: NSObject, NSWindowDelegate {
     private var devices = [""]
     private var hasInput = false
     private lazy var listen = NSButton(checkboxWithTitle: "启用全局按键", target: self, action: #selector(toggleListening))
-    private lazy var local = NSButton(checkboxWithTitle:"空格用本机整理",target:self,action:#selector(toggleLocal))
+    private let style = NSPopUpButton()
+    private let engine = NSPopUpButton()
+    private lazy var space = NSButton(checkboxWithTitle:"录音中按空格整理",target:self,action:#selector(toggleSpace))
+    private lazy var advanced = NSButton(checkboxWithTitle:"高级",target:self,action:#selector(tab))
+    private var checking:Task<Void,Never>?
+    private let monthly = NSPopUpButton(frame:.zero,pullsDown:true)
+    private var polishFailure:String?
+    private let speechStatus = NSTextField(labelWithString:"未检测")
+    private let polishStatus = NSTextField(labelWithString:"未检测")
+    var checkClient:((VoiceRoute,String,String?) throws -> Bailian)?
+    private var checkedGeneration:UUID?
+    private var passed = [Int:String]()
+    private var failedCandidate = Set<Int>()
+    private var editID = UUID()
     private lazy var tones = NSButton(checkboxWithTitle:"提示音",target:self,action:#selector(toggleSound))
-    private let audition = NSPopUpButton(frame:.zero,pullsDown:true)
+    private let incidents = NSPopUpButton(frame:.zero,pullsDown:true)
     var changeSound: ((Bool) -> Bool)?
-    var playSample: ((Cue) -> Void)?
+    var clearFaults: () -> Void = {}
     private let keyStatus = NSTextField(labelWithString:"")
     private let keyHint = NSTextField(labelWithString:"")
     private let workspace = NSTextField()
@@ -109,12 +140,11 @@ final class SettingsPane: NSObject, NSWindowDelegate {
     private let words = NSPopUpButton()
     private let info = NSTextField(labelWithString: "")
     private var original: Options
-    var trySample: () -> Void = {}
     private var suspended = false
     var canSave: () -> Bool = { true }
     var apply: (Options) -> (Options,String)? = { _ in nil }
     var changeListening: ((Bool) -> (Bool,String))?
-    var changeLocal: ((Bool) -> Bool)?
+    var changeSpace: ((Bool) -> Bool)?
     var revoke: (Term) -> (terms:[Term], removed:Bool) = { _ in ([],false) }
     var access:CloudAccess?
     var unlockCloud: () -> Void = {}
@@ -138,25 +168,10 @@ final class SettingsPane: NSObject, NSWindowDelegate {
         tabs.selectedSegment = 0
         for i in 0..<3 { tabs.setWidth(65, forSegment: i) }
         put(tabs, in: content, 230, 20, 216, 34)
-        let sample = NSButton(title: "试用合成短句", target: self, action: #selector(sampleTapped))
-        sample.image = NSImage(systemSymbolName: "play.fill", accessibilityDescription: nil)
-        sample.imagePosition = .imageLeading
-        sample.contentTintColor = .controlAccentColor
-        sample.setAccessibilityLabel("试用合成短句")
-        put(sample, in: content, 21, 68, 157, 36)
-        let privacy = NSTextField(labelWithString: "演示不录麦")
-        privacy.textColor = .secondaryLabelColor
-        privacy.font = .systemFont(ofSize: 12)
-        put(privacy,in:content,181,77,87,20)
-        put(tones,in:content,273,73,84,25)
-        audition.addItem(withTitle:"试听")
-        for cue in Cue.allCases {
-            let item = NSMenuItem(title:cue.label,action:#selector(auditionTapped(_:)),keyEquivalent:"")
-            item.target = self
-            item.representedObject = cue.rawValue
-            audition.menu?.addItem(item)
-        }
-        put(audition,in:content,351,69,96,32)
+        put(tones,in:content,26,73,94,25)
+        put(monthly,in:content,131,68,148,33)
+        put(incidents,in:content,300,68,146,33)
+        showFaults([])
         content.addSubview(body)
         let line = NSBox()
         line.boxType = .separator
@@ -171,7 +186,13 @@ final class SettingsPane: NSObject, NSWindowDelegate {
         put(done, in: content, 343, 397, 104, 38)
         service.target = self
         service.action = #selector(serviceChanged)
-        service.addItems(withTitles: ["千问 Streaming · 北京", "Apple 本机中文 · 离线"])
+        service.addItems(withTitles:VoiceRoute.allCases.map(\.title))
+        style.addItems(withTitles:["原稿","整理后写入","仅成稿"])
+        engine.addItems(withTitles:["本机整理","千问 Qwen Flash","内置句末整理","整段成稿"])
+        engine.target = self
+        engine.action = #selector(changedEngine)
+        secret.delegate = self
+        workspace.delegate = self
         key.addItems(withTitles: Binding.allCases.map(\.label))
         listen.toolTip = "立即生效。触发键和其他选项在保存设置后更新。"
         workspace.placeholderString = "可选 · 留空使用北京默认接口"
@@ -193,22 +214,150 @@ final class SettingsPane: NSObject, NSWindowDelegate {
         note.textColor = .secondaryLabelColor
         put(note, in: body, 26, y, 415, height)
     }
+    private var selectedRoute:VoiceRoute { VoiceRoute.allCases[service.indexOfSelectedItem] }
+    private func selectRoute(_ route:VoiceRoute) {
+        service.selectItem(withTitle:route.title)
+    }
     @objc private func serviceChanged() {
-        confirmCloud.state = service.indexOfSelectedItem == 0 ? .on : .off
+        editID = UUID()
+        resetChecks()
+        confirmCloud.state = selectedRoute == .local ? .off : .on
         updateLocal()
-        info.stringValue = service.indexOfSelectedItem == 1 ? "保存后用本机中文，全程离线" :
-            "千问识别上传音频，云端润色另上传原文，可能计费"
+        switch selectedRoute {
+        case .local: info.stringValue = "保存后用本机中文，全程离线"
+        case .streaming: info.stringValue = "实时上传音频，可保留原稿。云整理另发文字，可能计费。"
+        case .message:
+            advanced.state = .on
+            info.stringValue = "句末整理，仅返回成稿。请在百炼页填写北京业务空间 ID。"
+        case .omni: info.stringValue = "停录后整段上传，仅成稿。上限约 3 分 54 秒，长话请选 Streaming。"
+        }
     }
     @objc private func cloudChanged() {
-        service.selectItem(at: confirmCloud.state == .on ? 0 : 1)
+        if confirmCloud.state == .off { selectRoute(.local) }
+        else if selectedRoute == .local { selectRoute(original.onlineRoute ?? .streaming) }
         serviceChanged()
+        tab()
     }
     private func updatePlaceholder() {
         secret.placeholderString = original.hasSavedKey ? "本版曾保存 · 留空不更换" : "粘贴或导入百炼 API Key"
         reflectAccess()
     }
+    private func noteSpace() {
+        let hint = NSTextField(labelWithString:workspace.stringValue.isEmpty ? "北京默认域名 · 业务空间可选" : "沿用已填的北京业务空间")
+        hint.textColor = .secondaryLabelColor
+        hint.font = .systemFont(ofSize:12)
+        put(hint,in:body,119,74,318,20)
+    }
+    static func checkStamp(route:VoiceRoute,speech:Bool,time:String) -> String {
+        (speech ? route.rawValue.capitalized : "Qwen Flash") + " · " + time
+    }
+    private func showCheck(_ label:NSTextField, _ message:String, ok:Bool) {
+        let line = NSMutableAttributedString(string:"● " + message,attributes:[
+            .font:NSFont.systemFont(ofSize:12),.foregroundColor:NSColor.labelColor])
+        line.addAttribute(.foregroundColor,value:ok ? NSColor.systemGreen : NSColor.systemRed,range:NSRange(location:0,length:1))
+        label.attributedStringValue = line
+        if label === polishStatus { polishFailure = ok ? nil : message }
+    }
+    private func resetChecks() {
+        checkedGeneration = nil
+        passed.removeAll()
+        checking?.cancel()
+        checking = nil
+        polishFailure = nil
+        let model = selectedRoute == .local ? "本机中文" : selectedRoute.rawValue.capitalized
+        speechStatus.stringValue = "○ " + model + (selectedRoute == .local ? " · 离线" : " · 未检测")
+        speechStatus.toolTip = selectedRoute.model
+        polishStatus.toolTip = "qwen-flash"
+        polishStatus.stringValue = "○ Qwen Flash · 未检测"
+        for label in [speechStatus,polishStatus] { label.textColor = .secondaryLabelColor }
+    }
+    private func changedCandidate() {
+        editID = UUID()
+        failedCandidate.removeAll()
+        resetChecks()
+    }
+    func controlTextDidChange(_ obj:Notification) { changedCandidate() }
+    @objc private func checkService(_ sender:NSButton) {
+        guard !preview, isVisible, canSave(), let checkClient, let access, checking == nil else { return }
+        let index = sender.tag
+        let status = index == 0 ? speechStatus : polishStatus
+        passed.removeValue(forKey:index)
+        let route = selectedRoute
+        let host = workspace.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+        let speech = sender.tag == 0
+        let saved = host == original.workspace && secret.stringValue.isEmpty && route == original.route
+        let generation = access.generation
+        checkedGeneration = generation
+        let revision = editID
+        if !speech { polishFailure = nil }
+        guard route != .local, confirmCloud.state == .on else {
+            showCheck(status,"请先选择并授权千问识别",ok:false); return
+        }
+        guard !secret.stringValue.isEmpty || access.ready else {
+            showCheck(status,"请导入密钥或重新检查已存密钥",ok:false); return
+        }
+        guard host.isEmpty ? route != .message : Bailian.valid(host) else {
+            showCheck(status,"请在高级中填写北京业务空间 ID",ok:false); return
+        }
+        let client:Bailian
+        do {
+            let candidate = secret.stringValue.isEmpty ? nil : try KeyInput.single(secret.stringValue)
+            client = try checkClient(route,host,candidate)
+        } catch {
+            showCheck(status,"请检查密钥格式或解锁状态",ok:false); return
+        }
+        status.stringValue = "○ 正在检测…"
+        status.textColor = .secondaryLabelColor
+        checking = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            defer { if !Task.isCancelled { checking = nil } }
+            let message:String
+            let ok:Bool
+            do {
+                guard access.generation == generation, canSave() else { throw CancellationError() }
+                try await client.checkSample(speech:speech)
+                let when = Date().formatted(date:.omitted,time:.shortened)
+                message = Self.checkStamp(route:route,speech:speech,time:when)
+                ok = true
+            } catch {
+                if let issue = error as? PolishFailure {
+                    switch issue {
+                    case .quota: message = "请检查云整理额度或账户余额"
+                    case .access: message = "请检查密钥或 Qwen Flash 权限"
+                    case .limited: message = "请求过于频繁，请稍后重试"
+                    case .protection: message = "整理结果偏离样句，请重新检测"
+                    default: message = "请检查网络和云整理模型权限"
+                    }
+                } else if let issue = (error as? Notice)?.issue {
+                    switch issue {
+                    case .access: message = "请检查密钥或识别模型权限"
+                    case .quota: message = "请检查识别额度或账户余额"
+                    case .limited: message = "请求过于频繁，请稍后重试"
+                    case .incomplete: message = "内置句核对未通过，请重新检测"
+                    default: message = issue.rawValue + "，请检查网络或模型配置"
+                    }
+                } else { message = "请检查网络或模型权限后重试" }
+                ok = false
+            }
+            guard !Task.isCancelled else { return }
+            guard access.generation == generation, revision == editID, isVisible, canSave(), selectedRoute == route else {
+                resetChecks()
+                return
+            }
+            if ok {
+                passed[index] = message
+                failedCandidate.remove(index)
+                showCheck(status,(saved ? "已通过 " : "待保存 · 已通过 ") + message,ok:true)
+            } else {
+                showCheck(status,message,ok:false)
+                if !secret.stringValue.isEmpty { failedCandidate.insert(index) }
+            }
+            info.stringValue = saved ? "本次只检测已保存配置" : "本次只检测待保存配置，原配置未替换"
+        }
+    }
     func reflectAccess() {
         let ready = access?.ready == true
+        if let checkedGeneration, checkedGeneration != access?.generation || !canSave() { resetChecks() }
         if ready != (unlock.title == "已解锁") {
             info.stringValue = ready ? "千问已就绪 · 未联网验证" : "正在准备千问"
         }
@@ -223,16 +372,20 @@ final class SettingsPane: NSObject, NSWindowDelegate {
     }
     private func load(_ options: Options) {
         original = options
-        service.selectItem(at: options.cloud ? 0 : 1)
+        selectRoute(options.route)
+        changedCandidate()
+        updateUsage(options.usage)
+        advanced.state = options.route == .message ? .on : .off
+        space.state = options.space ? .on : .off
         key.selectItem(withTitle: options.key.label)
         loadDevices(options.device)
         workspace.stringValue = options.workspace
         updatePlaceholder()
+        if tabs.selectedSegment == 1 { tab() }
         confirmCloud.state = options.cloud && options.configured ? .on : .off
         secret.stringValue = ""
         listen.state = options.listen ? .on : .off
         tones.state = options.soundsOn ? .on : .off
-        audition.isEnabled = options.soundsOn
         updateLocal()
         learn.state = options.learning ? .on : .off
         share.state = options.shareHints ? .on : .off
@@ -278,14 +431,25 @@ final class SettingsPane: NSObject, NSWindowDelegate {
             info.stringValue = "旧记录缺少更新顺序，请选择要撤销的词"
         }
     }
+    private func updateUsage(_ book:MeterBook) {
+        var usage = book
+        usage.add(text:"",duration:0)
+        monthly.removeAllItems()
+        monthly.autoenablesItems = false
+        monthly.addItems(withTitles:["本月用量",usage.caption,"仅按完整回执估算北京原价，实际以账单为准。"])
+        for item in monthly.itemArray.dropFirst() { item.isEnabled = false }
+        monthly.toolTip = "不含折扣、缓存及缺失或中断请求"
+    }
     func changedFromMenu(_ next: Options) {
         guard isVisible else { return }
-        if original.cloud != next.cloud {
-            service.selectItem(at: next.cloud ? 0 : 1)
+        if original.route != next.route {
+            selectRoute(next.route)
+            resetChecks()
             confirmCloud.state = next.cloud && next.configured ? .on : .off
         }
         if original.listen != next.listen { listen.state = next.listen ? .on : .off }
         original = next
+        updateUsage(next.usage)
         updateLocal()
         reflectAccess()
         if tabs.selectedSegment == 2 { tab() }
@@ -311,11 +475,12 @@ final class SettingsPane: NSObject, NSWindowDelegate {
             keyHint.stringValue = "请先在百炼页配置千问，或选择本机中文并保存。"
         } else if original.cloud && access?.ready != true {
             keyHint.stringValue = "千问尚未就绪，请查看百炼页或改用本机中文。"
-        } else if active, issue?.contains("空格") == true {
-            keyHint.stringValue = "轻按开录，再按交原文。空格已放行，请从菜单停止并整理。"
+        } else if !active {
+            keyHint.stringValue = "可从菜单听写。启用按键后，轻按开录、再按停止，Esc 取消。"
         } else {
-            keyHint.stringValue = active ? "轻按开录，再按写原文。录音时按空格整理并写入，Esc 取消。" :
-                "可从菜单听写。启用按键后，轻按开录、再按交原文，Esc 取消。"
+            let end = original.route.onlyFinal ? "提交成稿" : original.tidy ? "整理写入" : "写原文"
+            let shortcut = !original.space ? "空格放行" : issue?.contains("空格") == true ? "空格放行，可用菜单" : "空格整理"
+            keyHint.stringValue = "轻按开录，再按" + end + "。 " + shortcut + "，Esc 取消。"
         }
     }
     @objc private func toggleSound() {
@@ -326,33 +491,47 @@ final class SettingsPane: NSObject, NSWindowDelegate {
             return
         }
         original.soundEnabled = selected
-        audition.isEnabled = selected
         info.stringValue = selected ? "提示音已开启 · 跟随系统输出" : "提示音已关闭"
     }
-    @objc private func auditionTapped(_ item:NSMenuItem) {
-        guard !preview, canSave(), original.soundsOn, let name = item.representedObject as? String,
-              let cue = Cue(rawValue:name) else { return }
-        playSample?(cue)
+    func showFaults(_ items:[FaultStamp]) {
+        incidents.removeAllItems()
+        incidents.autoenablesItems = false
+        incidents.addItem(withTitle:items.isEmpty ? "暂无故障" : "最近故障 · \(items.count)")
+        incidents.isEnabled = !items.isEmpty
+        incidents.toolTip = "本机只保留最近三次故障的时间、阶段和原因"
+        guard !items.isEmpty, let menu = incidents.menu else { return }
+        for item in items {
+            menu.addItem(withTitle:item.label,action:nil,keyEquivalent:"").isEnabled = false
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle:"清空本机故障记录",action:#selector(clearHistory),keyEquivalent:"").target = self
     }
+    @objc private func clearHistory() { clearFaults() }
     private func updateLocal() {
-        let offline = service.indexOfSelectedItem == 1
-        local.state = offline || original.localDoubleTap != false ? .on : .off
-        local.isEnabled = !offline && original.cloud
-        local.toolTip = offline ? "本机中文始终离线整理" : "仅改变 Mac 空格和菜单整理方式，识别仍用千问"
+        let route = selectedRoute
+        style.selectItem(at:route.onlyFinal ? 2 : original.tidyOnStop == true ? 1 : 0)
+        style.item(at:2)?.isHidden = !route.onlyFinal
+        style.isEnabled = !route.onlyFinal
+        engine.selectItem(at:route == .message ? 2 : route == .omni ? 3 :
+                          route == .local || original.localDoubleTap != false ? 0 : 1)
+        engine.item(at:2)?.isHidden = route != .message
+        engine.item(at:3)?.isHidden = route != .omni
+        engine.isEnabled = route == .streaming
     }
-    func reflectLocal(_ selected:Bool) {
-        original.localDoubleTap = selected
-        updateLocal()
+    @objc private func changedEngine() {
+        info.stringValue = engine.indexOfSelectedItem == 1 ? "云端整理额外上传文字，可能计费。保存后生效。" : "本机整理不再上传文字，保存后生效。"
     }
-    @objc private func toggleLocal() {
-        let selected = local.state == .on
-        guard local.isEnabled, canSave(), changeLocal?(selected) == true else {
-            updateLocal()
+    @objc private func toggleSpace() {
+        let on = space.state == .on
+        guard canSave(), changeSpace?(on) == true else {
+            space.state = original.space ? .on : .off
             info.stringValue = "请先结束当前操作"
             return
         }
-        reflectLocal(selected)
-        info.stringValue = selected ? "已生效 · 千问识别，空格本机整理" : "已生效 · 千问识别，空格千问润色"
+        original.spaceEnabled = on
+        let issue = preview || !AXIsProcessTrusted() ? "空格不可用" : nil
+        updateHint(listen.state == .on,issue:issue)
+        info.stringValue = !on ? "空格已放行" : issue ?? "已开启，录音中按空格停止并整理"
     }
     @objc private func toggleListening() {
         guard canSave(), let changeListening else {
@@ -361,13 +540,13 @@ final class SettingsPane: NSObject, NSWindowDelegate {
         }
         // 独立开关，不提交表单中的服务、触发键或密钥。
         let (active,note) = changeListening(listen.state == .on)
-        let pending = (service.indexOfSelectedItem == 0) != original.cloud ||
+        let pending = selectedRoute != original.route ||
             key.titleOfSelectedItem != original.key.label
         reflectListening(active,note:active && pending ?
             "当前用\(original.service)和\(original.key.label)，更改请点保存" : note)
     }
-    @objc private func sampleTapped() { trySample() }
     func suspend() {
+        resetChecks()
         suspended = false
         secret.stringValue = ""
         window?.orderOut(nil)
@@ -382,7 +561,7 @@ final class SettingsPane: NSObject, NSWindowDelegate {
         suspended = false
         window?.makeKeyAndOrderFront(nil)
     }
-    func windowWillClose(_ notification: Notification) { secret.stringValue = ""; suspended = false }
+    func windowWillClose(_ notification: Notification) { resetChecks(); secret.stringValue = ""; suspended = false }
     func show(_ options: Options) {
         if window == nil {
             let panel = NSWindow(contentRect: content.bounds, styleMask: [.titled, .closable],
@@ -404,12 +583,17 @@ final class SettingsPane: NSObject, NSWindowDelegate {
         body.subviews.forEach { $0.removeFromSuperview() }
         switch tabs.selectedSegment {
         case 0:
-            row("语音识别", service, 0)
-            row("声音输入", device, 35)
-            row("触发键", key, 70)
-            put(listen,in:body,119,108,158,23)
-            put(local,in:body,280,108,164,23)
-            note("开关立即生效，其余请点「保存设置」。空格拦截需辅助功能。",137,height:20)
+            row("识别模型",service,0)
+            row("声音输入",device,34)
+            let end = NSTextField(labelWithString:"按键结束")
+            end.font = .systemFont(ofSize:13,weight:.medium)
+            put(end,in:body,26,74,90,22)
+            put(style,in:body,119,68,128,29)
+            put(engine,in:body,248,68,197,29)
+            put(key,in:body,22,102,135,30)
+            put(listen,in:body,165,105,125,23)
+            put(space,in:body,296,105,150,23)
+            note("开关立即生效，其他选项请点「保存设置」。空格整理需辅助功能。",137,height:20)
             let divider = NSBox()
             divider.boxType = .separator
             put(divider,in:body,26,163,416,1)
@@ -433,16 +617,36 @@ final class SettingsPane: NSObject, NSWindowDelegate {
             updateHint(listen.state == .on,issue:ax ? nil : "空格不可用")
             put(keyHint,in:body,26,233,415,20)
         case 1:
-            row("业务空间", workspace, 2)
-            row("API Key", secret, 40)
-            put(NSButton(title:"导入密钥…",target:self,action:#selector(importKey)),in:body,114,75,110,34)
-            put(unlock,in:body,224,75,110,34)
-            let remove = NSButton(title:"移除已存密钥",target:self,action:#selector(removeSecret))
-            put(remove,in:body,333,75,116,34)
+            row("API Key",secret,0)
+            put(NSButton(title:"导入密钥…",target:self,action:#selector(importKey)),in:body,114,34,110,34)
+            if original.hasSavedKey {
+                put(unlock,in:body,224,34,110,34)
+                if advanced.state == .on {
+                    put(NSButton(title:"移除已存密钥…",target:self,action:#selector(removeSecret)),in:body,333,34,119,34)
+                }
+            }
+            put(advanced,in:body,26,70,78,25)
+            if advanced.state == .on {
+                workspace.placeholderString = "北京业务空间 ID · Message 必填"
+                put(workspace,in:body,119,68,326,29)
+            } else {
+                noteSpace()
+            }
+            put(confirmCloud,in:body,26,101,418,23)
+            note("可先检测再保存。仅发送内置样句，可能计费，不读取麦克风或稿件。",130,height:24)
+            for (i,status) in [speechStatus,polishStatus].enumerated() {
+                let button = NSButton(title:i == 0 ? "检测识别" : "检测云整理",target:self,action:#selector(checkService(_:)))
+                button.tag = i
+                let y = CGFloat(157 + i*38)
+                put(button,in:body,21,y,120,34)
+                status.font = .systemFont(ofSize:12)
+                status.maximumNumberOfLines = 2
+                status.lineBreakMode = .byWordWrapping
+                put(status,in:body,151,y+9,294,24)
+            }
+            note(selectedRoute == .omni ? "整段上限约 3 分 54 秒，长话建议使用 Streaming。" :
+                 "密钥仅存入本版钥匙串。不会自动切换识别路线。",235,height:22)
             reflectAccess()
-            note("导入文字剪辑或 UTF-8 文本，点「保存设置」存入本版钥匙串。\n重启、解锁或唤醒后自动准备。首次换版需重新导入。",111,height:38)
-            put(confirmCloud,in:body,26,155,417,25)
-            note("勾选并保存后使用千问。设置页不录音，请到目标应用开始。\n语音  Qwen Audio 3.1 ASR Flash Streaming\n云端润色  Qwen Flash",187,height:66)
         default:
             put(learn, in: body, 26, 1, 420, 23)
             put(share, in: body, 26, 34, 420, 23)
@@ -478,6 +682,7 @@ final class SettingsPane: NSObject, NSWindowDelegate {
             do {
                 let value = try KeyInput.read(url)
                 guard self.canSave() else { return }
+                self.changedCandidate()
                 self.secret.stringValue = value
                 self.info.stringValue = "已填入，尚未保存。请点「保存设置」"
             } catch {
@@ -487,8 +692,24 @@ final class SettingsPane: NSObject, NSWindowDelegate {
     }
     @objc private func save() {
         guard !preview, canSave() else { info.stringValue = "请先结束听写或关闭演示"; return }
+        guard checking == nil else { info.stringValue = "正在检测，请等待本次结果"; return }
+        let savedChecks = checkedGeneration == access?.generation ? passed : [:]
+        let noCloudPolish = selectedRoute.onlyFinal || engine.indexOfSelectedItem == 0 ||
+            (style.indexOfSelectedItem == 0 && space.state == .off)
+        let preserveSpeech = savedChecks[0] != nil && noCloudPolish && failedCandidate == [1]
+        guard secret.stringValue.isEmpty || failedCandidate.isEmpty || preserveSpeech else {
+            info.stringValue = failedCandidate.contains(0) ? "识别检测未通过，旧密钥未替换。请更正或重试。" :
+                "云整理未通过，请先通过识别检测，再选择本机整理或仅原稿。"
+            return
+        }
+        let rejectedPolish = polishFailure
+        let revision = editID
         var next = original
-        next.cloud = service.indexOfSelectedItem == 0
+        resetChecks()
+        next.cloud = selectedRoute != .local
+        if next.cloud { next.onlineRoute = selectedRoute }
+        if !selectedRoute.onlyFinal { next.tidyOnStop = style.indexOfSelectedItem == 1 }
+        if selectedRoute == .streaming { next.localDoubleTap = engine.indexOfSelectedItem == 0 }
         next.cloudConfirmed = next.cloud && confirmCloud.state == .on
         next.binding = Binding.allCases[key.indexOfSelectedItem].rawValue
         next.device = devices[device.indexOfSelectedItem]
@@ -496,6 +717,13 @@ final class SettingsPane: NSObject, NSWindowDelegate {
         next.shareHints = share.state == .on
         next.workspace = workspace.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard next.workspace.isEmpty || Bailian.valid(next.workspace) else { info.stringValue = "只需填写北京地域业务空间 ID"; return }
+        if next.route == .message && next.workspace.isEmpty {
+            advanced.state = .on
+            tabs.selectedSegment = 1
+            tab()
+            info.stringValue = "Message 需要北京业务空间 ID，尚未保存。"
+            return
+        }
         var verified:String?
         if !secret.stringValue.isEmpty {
             guard let access else { return }
@@ -514,6 +742,7 @@ final class SettingsPane: NSObject, NSWindowDelegate {
         }
         guard let (saved,note) = apply(next) else { info.stringValue = "当前无法保存，请先结束听写"; return }
         original = saved
+        updateUsage(saved.usage)
         loadDevices(saved.device)
         updateLocal()
         if let verified, saved.cloud, saved.configured {
@@ -522,7 +751,18 @@ final class SettingsPane: NSObject, NSWindowDelegate {
         }
         updatePlaceholder()
         reflectListening(saved.listen,note:note)
-        if saved.cloud && !saved.configured {
+        if !savedChecks.isEmpty, revision == editID, access?.ready == true, saved.cloud,
+           saved.configured, saved.route == selectedRoute, saved.workspace == next.workspace {
+            passed = savedChecks
+            checkedGeneration = access?.generation
+            for (index,stamp) in savedChecks {
+                let label = index == 0 ? speechStatus : polishStatus
+                showCheck(label,"已通过 " + stamp,ok:true)
+            }
+            if let rejectedPolish { showCheck(polishStatus,rejectedPolish,ok:false) }
+            info.stringValue = savedChecks[0] == nil ? "已保存 · 仅云整理检测通过" :
+                rejectedPolish == nil ? "已保存 · 上次识别检测通过" : "已保存 · 识别已通过，云整理未通过"
+        } else if saved.cloud && !saved.configured {
             info.stringValue = saved.hasSavedKey ? "密钥已存，请在百炼页确认启用千问" : "千问未配置，请在百炼页填入密钥"
         } else if verified != nil && note.hasPrefix("已保存") {
             info.stringValue = saved.cloud ? "密钥已核对 · 千问已解锁 · 未联网验证" : "本版密钥已存 · 仍使用本机中文"
@@ -569,10 +809,22 @@ final class SettingsPane: NSObject, NSWindowDelegate {
         info.stringValue = result.removed ? "已撤销记录" : "记录已变化，请重新选择，未撤销"
     }
     @objc private func removeSecret() {
-        guard !preview, canSave() else { return }
+        guard !preview, canSave(), let window, window.attachedSheet == nil, original.hasSavedKey else { return }
+        let alert = NSAlert()
+        alert.messageText = "移除本版已存密钥？"
+        alert.informativeText = "移除后，千问识别和云整理需重新配置。"
+        alert.addButton(withTitle:"取消")
+        alert.addButton(withTitle:"移除").hasDestructiveAction = true
+        alert.beginSheetModal(for:window) { [weak self] choice in
+            guard let self, choice == .alertSecondButtonReturn, self.isVisible, self.canSave() else { return }
+            self.removeConfirmed()
+        }
+    }
+    private func removeConfirmed() {
+        changedCandidate()
         access?.invalidate()
         secretChanged()
-        do { try KeyStore.remove(); original.hasSavedKey = false; didRemoveSecret(); secret.stringValue = ""; updatePlaceholder(); info.stringValue = "密钥已移除" }
+        do { try KeyStore.remove(); original.hasSavedKey = false; didRemoveSecret(); secret.stringValue = ""; updatePlaceholder(); tab(); info.stringValue = "密钥已移除" }
         catch { info.stringValue = error.localizedDescription }
     }
 }

@@ -133,9 +133,12 @@ final class Loop implements Direct.Identity,Link.Events {
             key(true);
             link.connect(null); expect("offline");
             pair=retained;
+            check(!link.route(Direct.RELAY));
             check(link.route("127.0.0.1:"+fields[2]));
             check(!link.route("abc:70000"));
             link.connect(null); expect("ready");check("READY".equals(in.readLine()));
+            check(!link.pointer(Link.Action.COPY,0,0) && !link.beginImage(id()) &&
+                  !link.send(id(),Link.Source.CLIPBOARD,"仅限同网"));
             check(link.send(id(),Link.Source.ORIGINAL,"无依据的伪原稿")); expect("failed");
             check(link.polish(id(),"无依据的待润色内容")); expect("failed");
             link.forget();

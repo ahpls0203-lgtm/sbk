@@ -10,7 +10,7 @@ final class Motion {
     void audio(float value,long now) {
         if(!Float.isFinite(value)) return;
         value=(float)Math.pow(Math.max(0,Math.min(1,value)),1.8);
-        if(value>.1f){
+        if(value>.055f){
             if(now-voice>650) started=now;
             voice=now;
         }
@@ -50,12 +50,16 @@ final class Motion {
             float sample=reduced || distance==0?level:history[6-distance];
             wave[i]=(float)Math.pow(Math.max(0,sample-.016f),.74);
         }
-        // 文字可能晚于最后一个声音，按新增字的时间起步和收光。
-        float t=Math.max(0,Math.min(1,(560-now+progress)/280f));
-        energy=reduced?0:t*t*(3-2*t);
+        // 声音推动整圈，返字仅在新增时加速。两种信号独立衰减，停录前不依赖中间稿。
+        float a=Math.max(0,Math.min(1,(320-(now-voice))/220f));
+        float sound=a*a*(3-2*a);
+        float t=Math.max(0,Math.min(1,(560-(now-progress))/280f));
+        float text=t*t*(3-2*t);
+        energy=reduced?0:Math.max(.78f*sound,text);
         if(energy==0){speed=0;return phase;}
-        speed+=(desired-speed)*(1-(float)Math.exp(-dt/65f));
-        phase=(phase+dt*.001f*speed*energy)%1;
+        float goal=(.23f+.10f*level)*sound+desired*text;
+        speed+=(goal-speed)*(1-(float)Math.exp(-dt/65f));
+        phase=(phase+dt*.001f*speed)%1;
         return phase;
     }
     static float offset(long ms) {

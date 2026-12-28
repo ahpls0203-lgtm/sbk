@@ -39,6 +39,10 @@ struct Gesture {
         phase = .idle
         blockedUntil = now + Self.window
     }
+    // 防余击从停止算起。网络慢时不再额外吞掉回执后的独立单击。
+    mutating func complete(now:Double, stopped:Double?) {
+        reset(now:phase == .finishing ? (stopped ?? now) : now)
+    }
     mutating func begin() { phase = .recording }
     mutating func stopFromMenu(polish: Bool) -> [Action] {
         guard phase == .recording else { return [] }

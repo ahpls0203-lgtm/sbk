@@ -12,7 +12,9 @@ final class PhoneKeys implements Direct.Identity {
     private final SharedPreferences prefs;
     PhoneKeys(Context context){ prefs=context.getSharedPreferences("direct",Context.MODE_PRIVATE); }
     public String saved(){ return prefs.getString("peer",""); }
-    public void remember(String value){ prefs.edit().putString("peer",value).apply(); }
+    public void remember(String value){ prefs.edit().remove("relay").putString("peer",value).apply(); }
+    public String relay(){ return prefs.getString("relay",""); }
+    public void relay(String record){ prefs.edit().putString("relay",record).apply(); }
     private KeyStore store() throws GeneralSecurityException {
         KeyStore keys=KeyStore.getInstance("AndroidKeyStore");
         try{ keys.load(null); }catch(IOException ex){ throw new KeyStoreException(ex); }
@@ -34,6 +36,6 @@ final class PhoneKeys implements Direct.Identity {
     public synchronized void forget(){
         try { store().deleteEntry(ALIAS); }
         catch(GeneralSecurityException ex){ throw new IllegalStateException("移除手机身份失败"); }
-        prefs.edit().remove("peer").apply();
+        prefs.edit().remove("peer").remove("relay").apply();
     }
 }

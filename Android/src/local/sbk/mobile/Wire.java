@@ -90,10 +90,78 @@ final class Wire {
             } catch(GeneralSecurityException ex){ throw new CertificateException("Mac 身份不符",ex); }
         }
     }
+    // 只接受随本版发行的站点和固定叶证书；同网已认证对端只能下发相遇号。
+    static final class RelaySite {
+        final String host, fingerprint;
+        final int port;
+        private final X509Certificate leaf;
+        RelaySite(String endpoint,byte[] der) throws GeneralSecurityException,IOException {
+            String line=endpoint.replaceFirst("\\r?\\n\\z","");
+            if(!(validRoute(line) || line.matches("localhost:[1-9][0-9]{0,4}")) ||
+                    !line.equals(line.toLowerCase(Locale.ROOT)) || der.length==0 || der.length>65536) throw new IOException();
+            int colon=line.indexOf(':');
+            host=line.substring(0,colon);
+            port=Integer.parseInt(line.substring(colon+1));
+            if(port>65535) throw new IOException();
+            leaf=(X509Certificate)java.security.cert.CertificateFactory.getInstance("X.509")
+                    .generateCertificate(new ByteArrayInputStream(der));
+            if(!Arrays.equals(der,leaf.getEncoded())) throw new CertificateException();
+            fingerprint=encode(MessageDigest.getInstance("SHA-256").digest(der));
+        }
+        String offered(String header) {
+            String[] f=header.split(" ",-1);
+            if(f.length==3 && f[0].equals("VR1") && fingerprint.equals(f[1])){
+                try { decode(f[2],32); return f[2]; } catch(IOException ignored){}
+            }
+            return "";
+        }
+        SSLSocket open() throws GeneralSecurityException,IOException {
+            KeyStore anchors=KeyStore.getInstance(KeyStore.getDefaultType());
+            anchors.load(null,null);
+            anchors.setCertificateEntry("relay",leaf);
+            TrustManagerFactory factory=TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            factory.init(anchors);
+            SSLContext context=SSLContext.getInstance("TLS");
+            context.init(null,factory.getTrustManagers(),null);
+            SSLSocket socket=(SSLSocket)context.getSocketFactory().createSocket();
+            SSLParameters parameters=socket.getSSLParameters();
+            parameters.setEndpointIdentificationAlgorithm("HTTPS");
+            socket.setSSLParameters(parameters);
+            socket.setEnabledProtocols(new String[]{"TLSv1.3"});
+            socket.setSoTimeout(8000);
+            socket.setTcpNoDelay(true);
+            return socket;
+        }
+        void join(SSLSocket outer,String route) throws IOException,GeneralSecurityException {
+            decode(route,32);
+            outer.connect(new InetSocketAddress(host,port),5000);
+            outer.startHandshake();
+            leaf.checkValidity();
+            if(!leaf.equals(outer.getSession().getPeerCertificates()[0])) throw new CertificateException();
+            // 自签叶作为锚时也显式核对 SAN，不接受 CN 猜测或其它域名。
+            boolean matched=false;
+            Collection<List<?>> names=leaf.getSubjectAlternativeNames();
+            if(names!=null) for(List<?> name:names){
+                int type=host.matches("[0-9.]+") ? 7:2;
+                if(name.size()>=2 && Integer.valueOf(type).equals(name.get(0)) && host.equalsIgnoreCase(String.valueOf(name.get(1)))) matched=true;
+            }
+            if(!matched) throw new CertificateException();
+            OutputStream output=outer.getOutputStream();
+            output.write(("VR1 P "+route+"\n").getBytes(StandardCharsets.US_ASCII));
+            output.flush();
+            outer.setSoTimeout(50000);
+            if(outer.getInputStream().read()!='+') throw new IOException();
+            outer.setSoTimeout(7000);
+        }
+    }
     static SSLSocket socket(Peer peer) throws GeneralSecurityException,IOException {
+        return socket(peer,null);
+    }
+    static SSLSocket socket(Peer peer,SSLSocket outer) throws GeneralSecurityException,IOException {
         SSLContext tls=SSLContext.getInstance("TLS");
         tls.init(null,new TrustManager[]{new Pinned(peer)},null);
-        SSLSocket socket=(SSLSocket)tls.getSocketFactory().createSocket();
+        SSLSocket socket=(SSLSocket)(outer==null ? tls.getSocketFactory().createSocket() :
+                tls.getSocketFactory().createSocket(outer,peer.address.getHostAddress(),peer.port,true));
         socket.setEnabledProtocols(new String[]{"TLSv1.3"});
         socket.setSoTimeout(7000);
         socket.setTcpNoDelay(true);

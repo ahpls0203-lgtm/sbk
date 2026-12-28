@@ -1,16 +1,71 @@
 import AVFoundation
 import Speech
 
+// 回执只存预定义阶段，绝不保留服务响应、录音、窗口或错误对象。
+enum SpeechIssue: String, Codable {
+    case monitor = "按键监听中断", permission = "麦克风未授权", unavailable = "音频输入不可用"
+    case noFrames = "未收到音频", stalled = "收音断流", backlog = "音频积压"
+    case preparation = "识别未就绪", expired = "开录等待超时", focus = "开录目标变化"
+    case secure = "安全输入保护", suspended = "系统会话暂停"
+    case handshake = "服务握手超时", network = "识别连接中断", timeout = "收尾超时"
+    case access = "识别访问受限", quota = "识别额度或账户受限", limited = "识别请求过于频繁"
+    case service = "服务拒绝任务", incomplete = "识别结果不完整", empty = "识别无文字"
+    case recognition = "识别中断", silence = "输入全为静音", size = "整段超出上限"
+    case refinement = "整理未完成", blockedEdit = "原稿保护", unverified = "写入待核对", board = "留板失败"
+    var stage:String {
+        switch self {
+        case .monitor, .suspended: return "监听"
+        case .permission, .preparation, .focus, .expired, .secure: return "开录"
+        case .unavailable, .noFrames, .stalled, .backlog, .silence, .size: return "收音"
+        case .refinement, .blockedEdit: return "整理"
+        case .unverified, .board: return "交付"
+        case .timeout, .incomplete: return "收尾"
+        default: return "识别"
+        }
+    }
+}
+
+struct FaultStamp: Codable, Equatable {
+    let minute:Int
+    let issue:SpeechIssue
+    static func adding(_ issue:SpeechIssue, to prior:[Self], now:Date = Date()) -> [Self] {
+        [Self(minute:Int(now.timeIntervalSince1970 / 60),issue:issue)] + prior.prefix(2)
+    }
+    var label:String {
+        let date = Date(timeIntervalSince1970:Double(minute) * 60)
+        return date.formatted(.dateTime.month().day().hour().minute()) + "   " + issue.stage + " · " + issue.rawValue
+    }
+}
+
 struct Notice: LocalizedError {
     enum Kind { case failure, protection, connection }
     let message: String
     let kind: Kind
-    init(_ message: String, kind: Kind = .failure) { self.message = message; self.kind = kind }
+    let issue: SpeechIssue?
+    init(_ message: String, kind: Kind = .failure, issue: SpeechIssue? = nil) {
+        self.message = message
+        self.kind = kind
+        self.issue = issue
+    }
     var errorDescription: String? { message }
 }
 
 typealias PCM = AsyncThrowingStream<AVAudioPCMBuffer, Error>
 typealias Update = @MainActor (String) -> Void
+
+// 只拦没有样本或所有位恒为零的输入，不用响度阈值裁掉轻声。
+struct AudioEvidence {
+    private var sampled = false
+    private var signal = false
+    mutating func add<C:Collection>(_ bytes:C) where C.Element:FixedWidthInteger {
+        sampled = sampled || !bytes.isEmpty
+        signal = signal || bytes.contains { $0 != 0 }
+    }
+    func requireSignal() throws {
+        if !sampled { throw Notice("未收到音频，请检查输入设备",issue:.noFrames) }
+        if !signal { throw Notice("收音全程静音，请检查输入设备",issue:.silence) }
+    }
+}
 
 final class Resampler {
     static let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000,
@@ -94,22 +149,26 @@ enum LocalSpeech {
                 if item.isFinal { committed += pending; pending = "" }
                 await update(committed + pending)
             }
-            guard pending.isEmpty else { throw Notice("本机识别未收到完整尾句") }
+            guard pending.isEmpty else { throw Notice("本机识别未收到完整尾句",issue:.incomplete) }
             guard !committed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw Notice("未识别到文字")
+                throw Notice("未识别到文字",issue:.empty)
             }
             return committed
         }
         do {
             try await analyzer.start(inputSequence: audio)
+            var evidence = AudioEvidence()
             for try await block in pcm {
                 try Task.checkCancellation()
+                guard let samples = block.int16ChannelData?[0] else { throw Notice("音频格式不符",issue:.unavailable) }
+                evidence.add(UnsafeBufferPointer(start:samples,count:Int(block.frameLength)))
                 guard case .enqueued = sink.yield(AnalyzerInput(buffer: block)) else {
-                    throw Notice("本机识别积压或中断，未写入")
+                    throw Notice("本机识别积压或中断，未写入",issue:.backlog)
                 }
             }
             sink.finish()
             try Task.checkCancellation()
+            try evidence.requireSignal()
             try await analyzer.finalizeAndFinishThroughEndOfInput()
             return try await results.value
         } catch {
