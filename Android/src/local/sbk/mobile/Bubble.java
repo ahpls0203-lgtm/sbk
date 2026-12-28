@@ -72,11 +72,10 @@ public final class Bubble extends Service {
             int size=Math.round(glass.d(65));
             bubble=new View(overlay){
                 @Override protected void onDraw(Canvas canvas){
-                    float center=getWidth()/2f,r=glass.d(25);
+                    float center=getWidth()/2f,r=glass.d(14);
                     glass.dark=tone==2 || (tone==0 && (getResources().getConfiguration().uiMode &
                             android.content.res.Configuration.UI_MODE_NIGHT_MASK)==android.content.res.Configuration.UI_MODE_NIGHT_YES);
-                    glass.lens(canvas,center,center,r);
-                    glass.mic(canvas,center,center,r*1.25f);
+                    glass.pill(canvas,center,center,r,isPressed(),false);
                 }
             };
             bubble.setContentDescription(MainActivity.APP_NAME+" 悬浮语音键");

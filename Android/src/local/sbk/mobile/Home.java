@@ -24,7 +24,7 @@ final class Home extends FrameLayout {
     private final int slop;
     private final Rim rim=new Rim();
     private Motion motion=new Motion();
-    private float x,y,r,voiceRadius,head,corner,dragX,dragY,startX,startY,waitX,waitY;
+    private float x,y,r,voiceRadius,head,corner,startX,startY,waitX,waitY;
     private int top,bottom,left,right;
     private boolean moved,held,lookback,touching,erasing;
     private Phone.Mode previous;
@@ -292,10 +292,12 @@ final class Home extends FrameLayout {
         float w=getWidth()-left-right,h=Math.max(d(110),getHeight()-top-bottom);
         x=left+w/2;
         head=top+Math.max(d(24),Math.min(d(30),h*.115f));
-        r=Math.min(Math.min(w*.173f,h*.19f),d(72));
-        boolean compact=phone.mode==Phone.Mode.RECORDING || phone.mode==Phone.Mode.PAD || phone.busy();
-        y=top+h*(compact?.86f:.8f);
-        if(compact) r=Math.min(d(32),r);
+        // 主键和录音、等待、回执共用同一坐标系。短横屏给右侧回看留足热区。
+        boolean shortScreen=h<d(370);
+        boolean padMode=phone.mode==Phone.Mode.PAD;
+        r=Math.min(shortScreen?d(26):d(36),w*.122f);
+        if(padMode) r=shortScreen?Math.min(d(22),Math.max(d(15),(w*.5f-d(120))*.5f)):d(26);
+        y=top+h*.80f;
         int side=Math.round(Math.max(d(16),Math.min(d(34),w*.082f)));
         float start=head+Math.max(d(26),Math.min(d(39),h*.13f));
         float edge=top+h;
@@ -304,10 +306,8 @@ final class Home extends FrameLayout {
         float footer=edge-Math.max(chipHeight/2+d(10),Math.min(d(48),h*.16f));
         float editorEnd=footer-Math.max(chipHeight/2+d(8),Math.min(d(43),h*.13f));
         // 短屏把回看和触板操作横排，控件优先保证 48dp 命中区。正文始终避开按钮。
-        boolean shortScreen=h<d(370);
-        if(shortScreen && compact) r=Math.min(r,d(26));
         float hit=Math.max(d(24),r);
-        voiceRadius=phone.mode==Phone.Mode.RECORDING ? Math.max(hit,Math.min(d(64),w*.20f)) : hit;
+        voiceRadius=2*r;
         y=Math.min(y,edge-hit-d(8));
         float end=y-hit-d(shortScreen?8:64);
         float tailWidth=shortScreen?Math.min(d(126),w/2-voiceRadius-d(18)):d(126);
@@ -328,11 +328,11 @@ final class Home extends FrameLayout {
         float chip=Math.min(w*.35f,d(162));
         box(discard,x-chip*.56f,footer,chip,chipHeight);
         box(confirm,x+chip*.56f,footer,chip,chipHeight);
-        float width=shortScreen?Math.min(d(86),(w/2-hit-d(24))/2):Math.min(d(95),w*.26f);
+        float width=shortScreen?Math.min(d(86),(w/2-voiceRadius-d(24))/2):Math.min(d(95),w*.26f);
         float bar=shortScreen?y:y-hit-d(43);
         float padEnd=bar-(shortScreen?hit+d(8):d(32));
         box(pad,x,(start+padEnd)/2,w-2*side,padEnd-start);
-        float dx=hit+d(8)+width/2;
+        float dx=voiceRadius+d(8)+width/2;
         box(erase,x-(shortScreen?dx:width*1.14f),bar,width,chipHeight);
         box(copy,shortScreen?x+dx:x,bar,width,chipHeight);
         box(paste,x+(shortScreen?dx+width+d(8):width*1.14f),bar,width,chipHeight);
@@ -364,6 +364,7 @@ final class Home extends FrameLayout {
         if(a==MotionEvent.ACTION_DOWN){
             removeCallbacks(openMenu); lastMenu=-1000;
             startX=e.getRawX(); startY=e.getRawY(); moved=held=false;
+            if(idle()) glass.touchLight(e.getX()/Math.max(1,v.getWidth()),e.getY()/Math.max(1,v.getHeight()));
             lightMic(idle());
             if(idle()) postDelayed(enterPad,ViewConfiguration.getLongPressTimeout());
             return true;
@@ -375,8 +376,10 @@ final class Home extends FrameLayout {
         float dx=e.getRawX()-startX,dy=e.getRawY()-startY;
         if(Math.hypot(dx,dy)>slop){ moved=true; removeCallbacks(enterPad); }
         if(moved || a==MotionEvent.ACTION_UP) lightMic(false);
+        else if(micDown && a==MotionEvent.ACTION_MOVE){
+            glass.touchLight(e.getX()/Math.max(1,v.getWidth()),e.getY()/Math.max(1,v.getHeight()));
+        }
         if(phone.mode==Phone.Mode.RECORDING && moved && !held){
-            dragX=Math.max(-d(106),Math.min(d(106),dx)); dragY=Math.max(-d(105),Math.min(d(18),dy));
             Phone.End next=dy<-d(47) && Math.abs(dx)>d(36)?(dx<0?Phone.End.EDIT:Phone.End.POLISH):null;
             if(next!=null && next!=destination) haptic();
             destination=next;
@@ -385,7 +388,7 @@ final class Home extends FrameLayout {
             removeCallbacks(enterPad);
             if(!held && !moved) v.performClick();
             else if(!held && destination!=null) phone.end(destination);
-            dragX=dragY=0; destination=null;moved=false;held=true;
+            destination=null;moved=false;held=true;
         }
         invalidate();
         return true;
@@ -394,7 +397,7 @@ final class Home extends FrameLayout {
         lightMic(false);
         removeCallbacks(openMenu);removeCallbacks(repeatErase);removeCallbacks(enterPad);
         lastMenu=-1000;erasing=moved=false;held=true;
-        dragX=dragY=0; destination=null;
+        destination=null;
         pad.cancelGesture();
     }
     private void label(Canvas c,String value,float cx,float cy,float size,int color){
@@ -407,11 +410,6 @@ final class Home extends FrameLayout {
     @Override protected void onDraw(Canvas c){
         super.onDraw(c);
         glass.mist(c,getWidth(),getHeight(),blur);
-        if(glass.dark){
-            if(phone.editing()) glass.protectText(c,getWidth(),getHeight(),editor.getBottom());
-            else if(scroll.getVisibility()==VISIBLE && !rendered.isEmpty())
-                glass.protectText(c,getWidth(),getHeight(),scroll.getBottom());
-        } else if(phone.editing()) c.drawColor(0x65f4f8ff);
         long now=SystemClock.uptimeMillis(),elapsed=now-feedbackAt;
         boolean reduced=!ValueAnimator.areAnimatorsEnabled();
         boolean alert=attention() && elapsed<1050;
@@ -423,10 +421,11 @@ final class Home extends FrameLayout {
         glass.status(c,left+d(39)+shift,head,phone.status);
         glass.more(c,getWidth()-right-d(39),head);
         if(idle()) {
-            if(alert){
-                glass.lens(c,x+shift,y,r);
-                glass.receipt(c,x+shift,y,r,cue);
-            } else glass.microphone(c,x,y,r,micDown);
+            c.save();
+            c.translate(shift,0);
+            glass.pill(c,x,y,r,micDown,alert);
+            if(alert) glass.receipt(c,x,y,r,cue);
+            c.restore();
         } else if(phone.mode==Phone.Mode.RECORDING){
             float phase=motion.frame(now,reduced);
             if(waiting!=motion.waiting(now)){
@@ -445,8 +444,8 @@ final class Home extends FrameLayout {
             } else if(waiting && !lookback){
                 label(c,phone.text.isEmpty()?"正在收音":"等待转写",waitX,waitY,14,Glass.alpha(glass.ink(),180));
             }
-            float cx=x+dragX*.46f,cy=y+dragY*.46f;
-            glass.waveform(c,cx,cy,voiceRadius,r,motion.wave);
+            glass.pill(c,x,y,r,false,true);
+            glass.waveform(c,x,y,r,motion.wave);
             if(!reduced) postInvalidateOnAnimation();
         } else if(phone.mode==Phone.Mode.PAD){
             float w=pad.getWidth(),h=pad.getHeight();
@@ -457,12 +456,13 @@ final class Home extends FrameLayout {
             glass.stroke(glass.dark?0x4affffff:0xd0ffffff,d(1));
             c.drawRoundRect(box,d(28),d(28),glass.paint);
             label(c,"触控板",pad.getLeft()+w/2,pad.getTop()+h/2,17,Glass.alpha(glass.ink(),100));
-            glass.lens(c,x,y,r);glass.mic(c,x,y,r);
+            glass.pill(c,x,y,r,false,false);
         } else if(phone.editing()){
             editorTitle.setTranslationX(shift);
         } else if(phone.busy()){
             String status=phone.mode==Phone.Mode.POLISHING?"正在润色":phone.preparingImage()?"正在传输图片":phone.mode==Phone.Mode.SENDING?"等待 Mac 回执":"收齐尾句";
-            label(c,status,x,y,16,glass.ink());
+            glass.pill(c,x,y,r,false,false);
+            if(tail.getVisibility()!=VISIBLE) label(c,status,waitX,waitY,14,glass.ink());
         }
     }
 }
