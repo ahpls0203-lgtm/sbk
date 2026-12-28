@@ -121,6 +121,52 @@ final class Glass {
             new float[]{0,.3f,.5f,.7f,1},CLAMP);
     private final Shader flow=new SweepGradient(0,0,
             new int[]{0xffaceeff,0xffeeccff,0xffffe1c3,0xffaffff0,0xffa6ceff,0xffaceeff},null);
+    // 把着色器极角换成胶囊弧长，与 Mac 一样从左上切点顺时针分配七段颜色。
+    private static final float[] perimeter=new float[160];
+    static {
+        double pi=Math.PI;
+        for(int i=0;i<perimeter.length;i++){
+            double angle=2*pi*i/perimeter.length,dx=Math.cos(angle),dy=Math.sin(angle);
+            double s;
+            if(Math.abs(dx)<=Math.abs(dy)){
+                double x=dx/Math.abs(dy);
+                s=dy<0?1+x:3+pi-x;
+            } else if(dx>0) s=2+pi/2+2*(angle>pi?angle-2*pi:angle);
+            else s=4+1.5*pi+2*(angle-pi);
+            perimeter[i]=(float)(s/(4+2*pi));
+        }
+    }
+    private final int[] rimColors=new int[perimeter.length+1];
+    private static int channel(float hue,float saturation,float value){
+        float pigment=Math.min(1,Math.max(0,Math.abs(hue%6-3)-1));
+        return byteValue(255*value*(1-(1-pigment)*saturation));
+    }
+    private void spectrum(Canvas c,Motion motion,boolean vertical){
+        float phase=motion.phase(),energy=motion.energy;
+        for(int i=0;i<perimeter.length;i++){
+            float u=perimeter[i],behind=phase-u;
+            behind-=Math.round(behind);
+            float tail=Math.max(0,1-Math.abs(behind)/(behind<0?.055f:.36f));
+            float head=ease((.038f-Math.abs(behind))/.029f)*energy;
+            float band=(u+1.63f-phase)%1*7;
+            int segment=(int)band;
+            float hue=(segment+ease((band-segment-.24f)/.52f))*6/7;
+            float saturation=Math.min(1,energy*1.3f)*(dark?.75f:.94f)*(1-head);
+            float value=dark?1:.84f+head*.16f;
+            float fade=.23f+.39f*energy+.13f*tail*tail+(vertical?.04f:0);
+            rimColors[i]=Color.argb(byteValue(255*fade),channel(hue,saturation,value),
+                    channel(hue+4,saturation,value),channel(hue+2,saturation,value));
+        }
+        rimColors[perimeter.length]=rimColors[0];
+        Shader edge=new SweepGradient(0,0,rimColors,null);
+        // 微光与亮芯走同一条实时轮廓。亮芯最后合成，避开玻璃白高光的冲淡。
+        line(edge,vertical?5.1f:3.2f);
+        paint.setAlpha(vertical?56:37);
+        c.drawPath(shape,paint);
+        line(edge,vertical?2.05f:.92f);
+        if(!vertical) paint.setAlpha(238);
+        c.drawPath(shape,paint);
+    }
     private final Shader spot=new RadialGradient(0,0,1,0xeaffffff,0x00faffff,CLAMP);
     private final Shader contact=new RadialGradient(0,0,39,
             new int[]{0xf5ffffff,0x6adbfbff,0x00dbfbff},null,CLAMP);
@@ -346,17 +392,21 @@ final class Glass {
         c.drawBitmapMesh(skin,SEGMENTS,1,mesh,0,null,0,paint);
         if(active && !draining && cue==null) tide(c,motion,vertical,reduced);
         if(active||draining){
-            transform.setRotate(active?motion.phase()*360:0);
-            flow.setLocalMatrix(transform);
-            line(flow,vertical?1.85f:1.05f);
-            paint.setAlpha(byteValue(119+65*p+(active?46*motion.energy:0)));
-            c.drawPath(shape,paint);
+            boolean colorful=active && !draining && cue==null && !reduced && motion.energy>0;
+            if(!colorful){
+                transform.setRotate(active?motion.phase()*360:0);
+                flow.setLocalMatrix(transform);
+                line(flow,vertical?1.85f:1.05f);
+                paint.setAlpha(byteValue(119+65*p+(active?46*motion.energy:0)));
+                c.drawPath(shape,paint);
+            }
             // 折光只沿两侧内壁掠向端部，中央仍透出原底。
             for(int side=-1;side<=1;side+=2){
                 glint(c,side*5,-side*(24+4*p),34,.14f+.68f*p);
                 glint(c,side*25,-side*(24+2*aft),31,.64f*aft);
                 glint(c,side*46,-side*18,24,.67f*tip);
             }
+            if(colorful) spectrum(c,motion,vertical);
         }
         if(pressed){
             shade(contact);
