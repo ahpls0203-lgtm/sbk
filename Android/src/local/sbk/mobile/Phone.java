@@ -21,10 +21,23 @@ final class Phone implements Link.Events {
         default void feedback(Cue cue){}
         void requirePairing();
         default boolean imageAllowed(){ return false; }
+        default boolean speechAllowed(){ return true; }
     }
     final Link link;
     private final Capture capture;
-    private final UI ui;
+    private UI ui;
+    private boolean heard;
+    void present(UI surface){ ui=surface; ui.update(); }
+    boolean receiving(){return mode==Mode.RECORDING && heard;}
+    // 悬浮键只接受明确的开录和原文结束。未收到首帧或仍在收尾时，可取消，不能补发。
+    void sideTap(){
+        if(!ready() || !ui.speechAllowed()) return;
+        if(mode==Mode.IDLE) record();
+        else if(receiving()) end(End.ORIGINAL);
+        else if(mode==Mode.RECORDING || mode==Mode.DRAINING) cancel();
+        else if(mode==Mode.SENDING) ui.notice("等待 Mac 回执，请勿重发");
+        else if(editing()) ui.notice("请回到言漾 VoxRipple 核对手机草稿");
+    }
     Link.Status status=Link.Status.UNPAIRED;
     Mode mode=Mode.IDLE;
     String text="", original="", recovery="";
@@ -55,7 +68,8 @@ final class Phone implements Link.Events {
     private static boolean empty(String value) { return value==null || value.trim().isEmpty(); }
 
     void record() {
-        if(mode!=Mode.IDLE || !available()) return;
+        if(mode!=Mode.IDLE || !available() || !ui.speechAllowed()) return;
+        heard=false;
         final String id=id();
         pending=id;
         sequence=-1;
@@ -65,9 +79,9 @@ final class Phone implements Link.Events {
         if(!link.start(id)) { failed(id); return; }
         if(!accepts(id) || mode!=Mode.RECORDING || !ready()) { failed(id); return; }
         if(!capture.start(id,link,new Capture.Listener(){
-            private boolean heard;
             public void level(float value) {
                 if(!accepts(id) || mode!=Mode.RECORDING) return;
+                if(!ui.speechAllowed()){ Phone.this.failed(id); return; }
                 ui.level(value);
                 if(!heard && ready()){ heard=true; ui.feedback(link.engine()==Link.Engine.LOCAL?Cue.LOCAL:Cue.START); }
             }
@@ -76,6 +90,7 @@ final class Phone implements Link.Events {
     }
     void end(End choice) {
         if(mode!=Mode.RECORDING) return;
+        if(!ui.speechAllowed() || capture.silenced()){ failed(pending); return; }
         capture.stop();
         ending=choice;
         String id=pending;
@@ -90,7 +105,7 @@ final class Phone implements Link.Events {
             return;
         }
         if(!empty(value)) text=value;
-        if(mode!=Mode.DRAINING || empty(value) || !ready()) { failed(id); return; }
+        if(mode!=Mode.DRAINING || empty(value) || !ready() || !ui.speechAllowed()) { failed(id); return; }
         original=text;
         pending=null;
         if(ending==End.EDIT) change(Mode.EDITING);

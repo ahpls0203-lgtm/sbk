@@ -155,10 +155,22 @@ enum Check {
             voiceOnly.tick(now)
             try require(flow.phase == voiceOnly.phase, "重复和标点不能在持续讲话的基础上额外加速")
         }
+        let highWater=flow.pressure().surface(at:0)
+        try require(highWater < 0.61 && highWater == voiceOnly.pressure().surface(at:0),
+                    "同声不同字，潮位不串用返字速度")
+        let peak=Flow.Pressure(center:1), echo=Flow.Pressure(echo:1), tip=Flow.Pressure(tip:1)
+        try require(peak.surface(at:0)<echo.surface(at:0),"中心水峰与鼓起同步")
+        for x in [-0.89,-0.54,0.54,0.89] {
+            let arrived=abs(x)<0.7 ? echo : tip
+            try require(arrived.surface(at:x) < peak.surface(at:x),"肩部与端部依次传导")
+        }
         let waitingPhase = flow.phase
         try require(moving != Flow().phase && waitingPhase != moving && flow.energy > 0 && flow.waiting(at:6.5),
                     "持续讲话即使在等待文字也沿边行进")
         flow.tick(8)
+        voiceOnly.tick(8)
+        try require(flow.pressure()==voiceOnly.pressure() && flow.pressure().surface(at:0)>highWater,
+                    "停顿水位回落，文字不独立推动")
         try require(!flow.waiting(at:8) && flow.phase == waitingPhase && flow.energy == 0 &&
                     flow.brightness(at:8) != flow.brightness(at:9), "静音原位呼吸")
         var brief = Flow(), sentence = Flow()
@@ -226,37 +238,55 @@ enum Check {
         let glass = capsule.subviews.compactMap { $0 as? NSGlassEffectView }.first
         let frost = glass?.contentView?.subviews.compactMap { $0 as? NSVisualEffectView }.first
         let dark = capsule.effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua
-        let tint = dark ? NSColor.black.withAlphaComponent(0.29) : NSColor.white.withAlphaComponent(0.22)
+        let tint = (dark ? NSColor.black : NSColor.white).withAlphaComponent(0.028)
         try require(frost?.material == .popover && frost?.blendingMode == .withinWindow &&
-                    frost?.state == .active && abs((frost?.alphaValue ?? 0)-(dark ? 0.36 : 0.42)) < 0.001 &&
+                    frost?.state == .active && frost?.isHidden == true && abs((frost?.alphaValue ?? 0)-0.10) < 0.001 &&
                     glass?.contentView?.subviews.count == 1 &&
                     glass?.contentView?.layer?.mask is CAGradientLayer, "仅中央柔化，两端保留折射")
         try require(glass?.style == .clear && glass?.contentView != nil &&
                     glass?.tintColor == tint && capsule.appearance == nil &&
                     glass?.frame == Capsule.pill && glass?.cornerRadius == Capsule.pill.height/2 &&
                     Capsule.pill.size == NSSize(width:166,height:44) &&
-                    Capsule.pill.midX == Capsule.size.width/2, "系统透明玻璃与居中紧凑声波")
+                    Capsule.pill.midX == Capsule.size.width/2, "系统透明玻璃与居中紧凑折光")
         var quiet = Flow(), loud = Flow()
         for i in 0..<35 {
             let now = Double(i)/20
             quiet.volume(0.15, at: now); quiet.tick(now)
             loud.volume(0.85, at: now); loud.tick(now)
         }
-        let bars = loud.barHeights()
-        try require(bars.count == 21 && bars[10] > quiet.barHeights()[10] && bars.allSatisfy { $0 == bars[10] },
+        let force = loud.pressure()
+        var rim = RimMotion()
+        let still = Flow.Pressure()
+        _ = rim.sample(still,at:0,active:true)
+        let edge = rim.sample(force,at:1.0/30,active:true)
+        try require(edge.center>0 && edge.center<=0.441 && edge.echo==edge.center && edge.tip==edge.center &&
+                    RimMotion.rise(0,edge)/22<0.06 && loud.pressure()==force,"外沿同帧起动，三处限速，不改变水峰")
+        let profile=RimMotion.Profile(Capsule.pill,force)
+        try require(abs(RimMotion.rise(0,force)-2.6)<0.001 && abs(RimMotion.rise(0.74,force)-2.42)<0.001 &&
+                    profile.height(at:profile.halfWidth)==0 && abs(profile.halfWidth-85.3)<0.001 &&
+                    abs(profile.height(at:profile.joint)-24.42)<0.001 &&
+                    profile.height(at:profile.joint-1)==profile.radius &&
+                    abs(profile.height(at:profile.joint+0.1)-profile.radius)<0.001 &&
+                    abs(profile.joint-RimMotion.Profile(Capsule.pill,force,inset:2.25).joint)<0.001,
+                    "中心与双肩限幅，内外同切点，圆弧接住肩高后平顺收口")
+        for i in 2...21 { _ = rim.sample(still,at:Double(i)/30,active:true) }
+        try require(rim.sample(still,at:1,active:true)==still && rim.sample(force,at:1.1,active:false)==still,
+                    "静音落稳，结束及减少动态不残留外沿位移")
+        try require(force.center > quiet.pressure().center && force.center == force.echo && force.echo == force.tip,
                     "等幅真实短窗不叠固定锥形，轻重有别")
         var transient = Flow()
         transient.volume([0.08,0.95,0.08],at:0.024)
         transient.tick(0.025)
-        let pulse = transient.barHeights()
-        let reduced = transient.barHeights(reduceMotion:true)
-        try require(pulse[10] > pulse[9] && pulse[10] > reduced[10] && pulse[10] < 32,
-                    "中心保留 8 毫秒尖峰，减动时平滑响应")
-        for step in 1...10 {
-            transient.volume([0.08,0.08],at:0.024 + Double(step)*0.016)
-            let shifted = transient.barHeights()
-            try require(shifted[10-step] == pulse[10] && shifted[10+step] == pulse[10] && shifted[10] < pulse[10],
-                        "真实短峰每 16 毫秒向两侧各传播一柱")
+        let pulse = transient.pressure()
+        try require(pulse.center > pulse.echo && pulse.center <= 1 && transient.pressure(reduceMotion:true) == .init(),
+                    "中心保留 8 毫秒尖峰，减少动态时保持轮廓稳定")
+        for step in 1...21 {
+            transient.volume(0.08,at:0.024 + Double(step)*0.008)
+            transient.tick(0.024 + Double(step)*0.008)
+            let shifted = transient.pressure()
+            if step > 1 { try require(shifted.center < pulse.center,"短峰离开中央") }
+            try require((shifted.echo == pulse.center) == (10...12).contains(step) &&
+                        (shifted.tip == pulse.center) == (18...20).contains(step),"肩部与圆端依次收到原短窗峰值")
         }
         let accessible = Capsule(accessibility:.init(reduceMotion:true,reduceTransparency:true,increaseContrast:true))
         accessible.refresh(flow:quiet,elapsed:0,now:1,message:nil,verified:false)
@@ -266,11 +296,14 @@ enum Check {
         capsule.refresh(flow:quiet,elapsed:0,now:1,message:"保留稿",verified:false)
         try require(glass?.frame == Capsule.pill, "未核验不显示成功态")
         capsule.refresh(flow:quiet,elapsed:1,now:2,message:"",verified:true)
-        try require(glass?.frame.width == glass?.frame.height && glass?.frame.midY == Capsule.pill.midY, "成功态居中")
+        try require(glass?.frame == Capsule.pill && Capsule.beam(elapsed:0.1,reduced:false).position <
+                    Capsule.beam(elapsed:0.6,reduced:false).position && Capsule.beam(elapsed:0.95,reduced:false).opacity == 0 &&
+                    Capsule.beam(elapsed:0.2,reduced:true).position == Capsule.beam(elapsed:0.6,reduced:true).position,
+                    "成功只掠过一次珠白光，保持居中，减动不移动")
         capsule.refresh(flow:loud,elapsed:0,now:3,message:nil,verified:false)
         try require(glass?.frame == Capsule.pill && glass?.contentView?.frame == glass?.bounds &&
                     capsule.subviews.contains { $0 !== glass && $0.frame == Capsule.pill && $0.wantsLayer },
-                    "下一句恢复完整玻璃和独立波形层")
+                    "下一句恢复完整玻璃和独立回执层")
         try require(Session.clock(65.9) == "01:05" && Session.clock(3723) == "1:02:03", "菜单时长")
         print("PASS 系统玻璃 · 居中声波 · 连续短窗振幅 · 减少动态 · 核验态 · 菜单时长")
         let options = Options()

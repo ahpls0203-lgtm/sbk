@@ -40,6 +40,44 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
     private void status(Status next){ state=next; phone.status(next); }
     static void check(boolean value,String why){ if(!value)throw new AssertionError(why); }
 
+    boolean granted=true,muted;
+    @Override public boolean speechAllowed(){return granted;}
+    @Override public boolean silenced(){return muted;}
+    void floating(){
+        phone.attach();
+        status(Status.READY);
+        phone.present(this);
+        check(!active && starts==0,"切换界面不自动开麦");
+        phone.sideTap();
+        String id=phone.pending;
+        Listener stale=stream;
+        phone.sideTap();
+        stale.level(.7f);
+        phone.transcript(id,1,"迟到",true);
+        check(!active && finishes==0 && deliveries==0 && phone.mode==Phone.Mode.IDLE,"首帧前可取消");
+        phone.sideTap(); stream.level(.6f); phone.sideTap();
+        id=phone.pending;
+        phone.sideTap();phone.transcript(id,1,"迟到",true);
+        check(!active && deliveries==0 && phone.mode==Phone.Mode.IDLE,"收尾可撤销");
+        phone.sideTap(); stream.level(.7f);phone.sideTap();
+        phone.transcript(phone.pending,1,"原文",true);
+        phone.sideTap();phone.sideTap();
+        check(!active && deliveries==1 && starts==3 && via==Source.ORIGINAL &&
+              body.equals("原文") && phone.mode==Phone.Mode.SENDING,"仅发送一次，等待回执不重开");
+        phone.delivered(phone.pending,Result.VERIFIED);
+        phone.sideTap();stream.level(.5f);phone.sideTap();
+        granted=false;
+        phone.transcript(phone.pending,1,"撤权",true);phone.sideTap();
+        check(!active && deliveries==1 && starts==4 && phone.editing(),"撤权留稿不提交");
+        phone.cancel();
+        granted=true;
+        phone.sideTap();stream.level(.5f);muted=true;phone.sideTap();
+        check(!active && deliveries==1 && finishes==3,"系统抢麦不作原文结束");
+        muted=false;
+        phone.sideTap();stream.level(.3f);id=phone.pending;
+        status(Status.OFFLINE);status(Status.READY);phone.transcript(id,2,"旧句",true);
+        check(!active && starts==6 && deliveries==1,"断链停采，恢复不重录不重发");
+    }
     void receiptCues(){
         phone.attach();
         status(Status.READY);
@@ -201,6 +239,15 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
             check(next!=spoken && speech.energy>0,"整段无中间稿仍随发声流动");
             spoken=next;
         }
+        float high=Motion.surface(0,flow.center,flow.echo,flow.tip,false);
+        check(high<.61f && high==Motion.surface(0,speech.center,speech.echo,speech.tip,false),"水峰只跟声音，不随返字加速");
+        for(boolean vertical:new boolean[]{false,true}){
+            for(float x:new float[]{-.54f,.54f,-.89f,.89f}){
+                float arriving=Math.abs(x)<.7f?Motion.surface(x,0,1,0,vertical):Motion.surface(x,0,0,1,vertical);
+                check(arriving<Motion.surface(x,1,0,0,vertical),"肩部与端部依次传导");
+            }
+            check(Motion.surface(0,1,0,0,vertical)<Motion.surface(0,0,1,0,vertical),"中心与鼓起同步");
+        }
         float phase=flow.frame(6200);
         check(flow.waiting(6100) && speech.waiting(6100) && phase==baseline.frame(6200),"持续有声无新增字等待");
         speech.frame(6300);
@@ -209,6 +256,9 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
         flow.update("甲乙",8100);
         float late=flow.frame(8150);
         check(late!=phase && flow.energy>0,"停顿后迟到字点亮");
+        baseline.frame(8000);baseline.frame(8150);
+        check(flow.center==baseline.center && flow.echo==baseline.echo && flow.tip==baseline.tip,
+                "静音和迟到字不推动水峰");
         flow.update("甲",8550);flow.update("甲乙！",8680);
         check(flow.frame(8700)==late && flow.energy==0,"回退和补标点不续转");
         flow.update("甲乙丙",8900);
@@ -217,5 +267,5 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
               Motion.offset(105)<-5 && Motion.offset(350)==0,"减动静止与短震归位");
         System.out.println("PASS 未配对保护、终稿与回执、迟到事件、手工编辑、润色预览、剪贴直送、断线与后台释放、声波流光");
     }
-    public static void main(String[] args){ new PhoneChecks().receiptCues(); new PhoneChecks().run(); }
+    public static void main(String[] args){ new PhoneChecks().floating(); new PhoneChecks().receiptCues(); new PhoneChecks().run(); }
 }

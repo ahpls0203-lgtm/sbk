@@ -33,27 +33,226 @@ private final class LensPanel: QuietPanel {
 private extension NSGlassEffectView {
     func applyMaterial(_ radius: CGFloat, dark: Bool) {
         if style != .clear { style = .clear }
-        let tint = dark ? NSColor.black.withAlphaComponent(0.29) : NSColor.white.withAlphaComponent(0.22)
+        let tint = (dark ? NSColor.black : NSColor.white).withAlphaComponent(0.028)
         if tintColor != tint { tintColor = tint }
         if cornerRadius != radius { cornerRadius = radius }
     }
 }
 
-// 一束斜光沿左上肩渐隐，右下只留一点回光。中间完全镂空。
-private final class Rim: NSView {
-    private let sheen = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-        colors: [0.80,0.65,0.18,0,0,0.14,0.46].map { NSColor(white:1, alpha:$0).cgColor } as CFArray,
-        locations: [0,0.06,0.27,0.43,0.76,0.92,1])
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext, let sheen else { return }
-        ctx.saveGState()
-        for inset in [0.23,1.09] {
-            let box = bounds.insetBy(dx:inset,dy:inset)
-            ctx.addPath(CGPath(roundedRect:box,cornerWidth:box.height/2,cornerHeight:box.height/2,transform:nil))
+// 只约束玻璃外缘的帧间位移。水面仍逐帧使用原始 PCM 压力，不改变短峰和传导时序。
+struct RimMotion {
+    private var previous:Double?
+    private var value=Flow.Pressure()
+    mutating func sample(_ input:Flow.Pressure,at now:Double,active:Bool) -> Flow.Pressure {
+        guard active else { self = .init(); return .init() }
+        let dt = previous.map { min(0.07,max(0,now-$0)) } ?? (1.0/60)
+        previous=now
+        func follow(_ last:Double,_ target:Double) -> Double {
+            let advance=(target-last)*(1-exp(-dt/(target>last ? 0.026 : 0.052)))
+            let limit=13.2*dt
+            let result=last+max(-limit,min(limit,advance))
+            return target==0 && result<0.001 ? 0 : result
         }
+        value = .init(center:follow(value.center,input.center),echo:follow(value.echo,input.echo),
+                      tip:follow(value.tip,input.tip))
+        return value
+    }
+    static func rise(_ u:Double,_ power:Flow.Pressure) -> Double {
+        func blend(_ t:Double) -> Double { t*t*(3-2*t) }
+        // 中央与双肩交叠时取平滑插值，避免两个峰相加。与圆弧相接处斜率归零。
+        let f=min(1,u/0.74)
+        let w=blend(f*f)
+        return 2.6*power.center*(1-w)+2.42*power.echo*w
+    }
+    // 圆端接走肩部升幅，所有内退线使用同一个切点。总宽只由端部包络决定。
+    struct Profile {
+        let halfWidth, radius, joint:Double
+        private let base:Double
+        private let power:Flow.Pressure
+        init(_ pill:NSRect,_ power:Flow.Pressure,inset:Double = 0) {
+            self.power=power
+            base=pill.height/2-inset
+            halfWidth=pill.width/2+2.3*power.tip-inset
+            radius=base+RimMotion.rise(1,power)
+            joint=halfWidth-radius
+        }
+        func height(at x:Double) -> Double {
+            let u=abs(x)
+            if u<=joint { return base+RimMotion.rise(u/joint,power) }
+            if u>=halfWidth { return 0 }
+            let dx=u-joint
+            return sqrt(max(0,radius*radius-dx*dx))
+        }
+    }
+}
+
+
+
+// 真实玻璃负责折射。只在原轮廓附近画厚度和高光，中心不铺灰底。
+private final class Rim: NSView {
+    var power = Flow.Pressure()
+    var raw = Flow.Pressure()
+    var listening = false
+    var reduced = false
+    private static func gradient(_ stops:[UInt32]) -> CGGradient? {
+        let colors=stops.map { rgba -> CGColor in
+            let r=CGFloat((rgba>>24)&255)/255, g=CGFloat((rgba>>16)&255)/255
+            let b=CGFloat((rgba>>8)&255)/255, a=CGFloat(rgba&255)/255
+            return NSColor(srgbRed:r,green:g,blue:b,alpha:a).cgColor
+        }
+        return CGGradient(colorsSpace:CGColorSpaceCreateDeviceRGB(),colors:colors as CFArray,locations:nil)
+    }
+    private static let front=gradient([0x67c3e3ff,0x77d4e6ff,0x91b2f5ff])
+    private static let back=gradient([0x98c4f8ff,0xd6b1f8ff])
+    private static let lip=gradient([0xffffff1a,0xf4ffffe8,0xfff0cfa3,0xffeadafa,0xffffff26])
+    private static let beam=gradient([0xb7feff00,0xb7feff59,0xfffff5e6,0xaafffa49,0xc7fbff00])
+    private static let axis = (0...80).map { -cos(Double($0)*Double.pi/80) }
+    // 与横竖手机键共用同一组无量纲液面曲线。水下折光受近处液面裁切。
+    private func water(_ ctx:CGContext) {
+        let signal = reduced ? Flow.Pressure(center:0.37,echo:0.37,tip:0.37) : raw
+        let lag = Flow.Pressure(center:0.32*signal.center+0.68*signal.echo,
+                                echo:0.38*signal.echo+0.62*signal.tip,tip:signal.tip)
+        let level = 0.76+0.24*(0.38*signal.center+0.36*signal.echo+0.26*signal.tip)
+        let gain = level*0.62
+        let tilt = 18*(signal.center-signal.echo)+9*(signal.echo-signal.tip)
+        let sea=CGMutablePath(), lee=CGMutablePath(), curl=CGMutablePath()
+        let p=Capsule.pill
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        ctx.addPath(Self.contour(2.25,power))
+        ctx.clip()
+        ctx.translateBy(x:p.midX,y:p.midY)
+        let profile=RimMotion.Profile(p,power)
+        let halfWidth=profile.halfWidth
+        ctx.scaleBy(x:halfWidth/54,y:-p.height/54)
+        for index in 0...80 {
+            let u = Self.axis[index]
+            let front=signal.surface(at:u), behind=lag.surface(at:u)
+            let back=0.74*behind+0.043+0.11*u
+            let ray=0.67*front+0.33*behind+0.21-0.125*u*u
+            let x=abs(u)*halfWidth
+            let half=27*profile.height(at:x)/(p.height/2)
+            func add(_ path:CGMutablePath,_ y:Double){
+                let point=CGPoint(x:54*u,y:y*half)
+                if index==0 { path.move(to:point) } else { path.addLine(to:point) }
+            }
+            add(sea,front);add(lee,back);add(curl,ray)
+        }
+        func clip(_ path:CGPath){
+            ctx.addPath(path)
+            ctx.addLine(to:CGPoint(x:54,y:36));ctx.addLine(to:CGPoint(x:-54,y:36))
+            ctx.closePath();ctx.clip()
+        }
+        func strand(_ path:CGPath?,_ color:CGGradient?,_ width:Double,_ strength:Double,_ dx:Double=0) {
+            guard let color else { return }
+            ctx.saveGState()
+            if let path {
+                ctx.addPath(path);ctx.setLineWidth(width);ctx.setLineJoin(.round)
+                ctx.replacePathWithStrokedPath();ctx.clip()
+            }
+            ctx.setAlpha(strength)
+            ctx.drawLinearGradient(color,start:CGPoint(x:-54+dx,y:0),end:CGPoint(x:54+dx,y:0),
+                                   options:[.drawsBeforeStartLocation,.drawsAfterEndLocation])
+            ctx.restoreGState()
+        }
+        ctx.saveGState();clip(lee)
+        let shine = level*0.75*(effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua ? 0.63 : 0.79)
+        strand(nil,Self.back,0,0.06*gain)
+        ctx.restoreGState()
+        strand(lee,Self.lip,2.2,0.29*shine)
+        ctx.saveGState();clip(sea)
+        strand(nil,Self.front,0,0.10*gain)
+        // 复用液面曲线，仅在水下渐隐。青色焦散始终紧靠珠白亮边。
+        ctx.saveGState()
+        ctx.setLineJoin(.round)
+        ctx.setLineCap(.round)
+        ctx.translateBy(x:0,y:3.1+0.4*signal.echo)
+        ctx.setShadow(offset:.zero,blur:3.1,color:NSColor(srgbRed:0.36,green:0.83,blue:0.93,alpha:0.47*gain).cgColor)
+        ctx.addPath(sea)
+        ctx.setLineWidth(3.8)
+        ctx.setStrokeColor(NSColor(srgbRed:0.39,green:0.74,blue:0.86,alpha:0.23*gain).cgColor)
+        ctx.strokePath()
+        ctx.restoreGState()
+        strand(curl,Self.beam,4.6,0.11*gain,-tilt)
+        strand(curl,Self.beam,1.6,0.20*gain,-tilt)
+        if let light {
+            ctx.translateBy(x:tilt,y:12-11*signal.echo)
+            ctx.scaleBy(x:37,y:14)
+            ctx.setAlpha(0.14*gain)
+            ctx.drawRadialGradient(light,startCenter:.zero,startRadius:0,endCenter:.zero,endRadius:1,options:[])
+        }
+        ctx.restoreGState()
+        strand(sea,Self.lip,5.6,0.26*shine,tilt*0.42)
+        strand(sea,Self.lip,2.7,0.49*shine,tilt*0.42)
+        strand(sea,Self.lip,1.36,0.98*shine,tilt*0.42)
+    }
+    private let sheen = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+        colors: [0.97,0.68,0.23,0.05,0.08,0.33,0.8].map { NSColor(white:1, alpha:$0).cgColor } as CFArray,
+        locations:[0,0.06,0.27,0.43,0.76,0.92,1])
+    private let light = CGGradient(colorsSpace:CGColorSpaceCreateDeviceRGB(),
+        colors:[0.93,0.36,0].map { NSColor(white:1,alpha:$0).cgColor } as CFArray,locations:[0,0.38,1])
+    static func contour(_ inset:Double,_ power:Flow.Pressure) -> CGPath {
+        let box=Capsule.pill
+        let profile=RimMotion.Profile(box,power,inset:inset)
+        let r=profile.radius, edge=profile.joint
+        let path = CGMutablePath()
+        func point(_ x:Double,_ side:Double) -> CGPoint {
+            CGPoint(x:box.midX+x,y:box.midY+side*profile.height(at:x))
+        }
+        path.move(to:point(-edge,1))
+        for side in [1.0,-1.0] {
+            for i in 1...56 { path.addLine(to:point(side*edge*(Double(i)/28-1),side)) }
+            path.addArc(center:CGPoint(x:box.midX+side*edge,y:box.midY),radius:r,
+                        startAngle:side * .pi/2,endAngle:-side * .pi/2,clockwise:true)
+        }
+        path.closeSubpath()
+        return path
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext, let sheen, let light else { return }
+        let p = Capsule.pill
+        let edge = Self.contour(0.38,power)
+        ctx.saveGState()
+        ctx.addPath(edge)
+        ctx.clip()
+        if listening {
+            ctx.setFillColor(NSColor(srgbRed:0.64,green:0.89,blue:1,alpha:0.029+0.041*power.center).cgColor)
+            ctx.fill(bounds)
+            water(ctx)
+        }
+        // 微鼓只在原生透镜外缘增厚，两侧连续衔接，中心始终透底。
+        if power != .init() {
+            ctx.saveGState()
+            ctx.addPath(edge)
+            ctx.addPath(Self.contour(1.1,power))
+            ctx.clip(using:.evenOdd)
+            ctx.setFillColor(NSColor(srgbRed:0.72,green:0.91,blue:1,alpha:0.20).cgColor)
+            ctx.fill(bounds)
+            ctx.restoreGState()
+        }
+        // 延迟折光沿着肩部向圆端传递，静音时仅保留上下沿薄亮线。
+        let profile=RimMotion.Profile(p,power), shoulder=profile.joint
+        for side in [-1.0,1.0] {
+            for (x,strength) in [(2.0,power.center),(0.74*shoulder,power.echo),(shoulder+12,power.tip)] where strength > 0 {
+                let y=profile.height(at:x)-3.2
+                ctx.saveGState()
+                ctx.translateBy(x:p.midX+side*x,y:p.midY+side*y)
+                ctx.scaleBy(x:43,y:5.5)
+                ctx.setAlpha(min(1,strength*0.86))
+                ctx.drawRadialGradient(light,startCenter:.zero,startRadius:0,endCenter:.zero,endRadius:1,options:[])
+                ctx.restoreGState()
+            }
+        }
+        ctx.addPath(edge)
+        ctx.addPath(Self.contour(2.7,power))
         ctx.clip(using:.evenOdd)
-        ctx.drawLinearGradient(sheen,start:CGPoint(x:bounds.midX-3,y:bounds.maxY),
-                               end:CGPoint(x:bounds.midX+3,y:bounds.minY),
+        ctx.setFillColor(NSColor(srgbRed:0.35,green:0.64,blue:0.77,alpha:0.22+power.center*0.18).cgColor)
+        ctx.fill(bounds)
+        ctx.addPath(edge)
+        ctx.addPath(Self.contour(1.33,power))
+        ctx.clip(using:.evenOdd)
+        ctx.drawLinearGradient(sheen,start:CGPoint(x:p.midX-7,y:p.maxY),
+                               end:CGPoint(x:p.midX+7,y:p.minY),
                                options:[.drawsBeforeStartLocation,.drawsAfterEndLocation])
         ctx.restoreGState()
     }
@@ -74,14 +273,11 @@ enum Glint {
 private final class Spectrum: NSView {
     var phase = 0.0
     var energy = 0.0
-    var sound = 0.0
     var waiting = false
-    // 每个亚像素只混合一次。缓存到圆弧的距离及弧长，避免许多独立短线叠出锯齿。
+    var power = Flow.Pressure()
+    // 只缓存每个像素对应的弧长色相。实际位置与玻璃边缘共用同一条动态曲线。
     private static let samples = 1024
-    private struct Point {
-        let offset:Int, sample:Int
-        let core:Float, halo:Float
-    }
+    private struct Point { let offset:Int, sample:Int }
     private static let width = Int(Capsule.size.width * 2)
     private static let height = Int(Capsule.size.height * 2)
     private static let perimeter:[Point] = {
@@ -94,68 +290,32 @@ private final class Spectrum: NSView {
                 let x = (Double(column)+0.5)/2
                 let dx = x - min(right,max(left,x))
                 let distance = abs(r-hypot(dx,dy))
-                guard distance < 7 else { continue }
+                guard distance < 10 else { continue }
                 let s:Double
                 if dx > 0 { s = w + r*atan2(dx,dy) }
                 else if dx < 0 { s = 2*w + arc + r*atan2(-dx,-dy) }
                 else { s = dy >= 0 ? x-left : w+arc+right-x }
                 let index = Int((s * Double(samples)/(2*(w+arc))).rounded()) % samples
-                let core = Float(min(1,max(0,(1.03-distance)/0.54)))
-                let halo = Float(exp(-distance*distance/10))
-                points.append(Point(offset:row*width+column,sample:index,core:core,halo:halo))
+                points.append(Point(offset:row*width+column,sample:index))
             }
         }
         return points
     }()
     private static let space = CGColorSpaceCreateDeviceRGB()
     private var pixels = [SIMD4<UInt8>](repeating:.zero,count:Spectrum.width * Spectrum.height)
-    // 局部反光随音量明暗，外圈色段另按周长连续走动。
-    private func reflect(_ ctx:CGContext, in p:NSRect) {
-        guard sound > 0.001 else { return }
-        // 浅玻璃用深蓝内缘托住一线青光。暗底仍保留明亮的蓝紫反射。
-        let dark = effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua
-        let blue = NSColor(srgbRed:0.01,green:dark ? 0.74 : 0.50,blue:1,alpha:1)
-        let violet = NSColor(srgbRed:dark ? 0.54 : 0.33,green:dark ? 0.42 : 0.18,blue:1,alpha:1)
-        let colors = [blue.withAlphaComponent(0),blue,.init(srgbRed:dark ? 0.5 : 0,green:dark ? 0.97 : 0.62,blue:1,alpha:1),
-                      violet,violet.withAlphaComponent(0)].map(\.cgColor)
-        guard let gradient = CGGradient(colorsSpace:CGColorSpaceCreateDeviceRGB(),
-            colors:colors as CFArray,locations:[0,0.29,0.48,0.72,1]) else { return }
-        let reach = 17 + sound*43
-        for side in [-1.0,1.0] {
-            let center = p.midX - side * 9
-            let y = side > 0 ? p.maxY : p.minY
-            for (thickness,opacity) in [(6+sound*8,0.28),(3+sound*4.5,0.58),(1.2+sound*1.1,1.0)] {
-                ctx.saveGState()
-                ctx.clip(to:CGRect(x:p.minX,y:side > 0 ? p.midY : p.minY,width:p.width,height:p.height/2))
-                ctx.addPath(CGPath(roundedRect:p,cornerWidth:p.height/2,cornerHeight:p.height/2,transform:nil))
-                ctx.setLineWidth(thickness)
-                ctx.replacePathWithStrokedPath()
-                ctx.clip()
-                ctx.setAlpha(opacity * min(1,1.32 * pow(sound,0.69)))
-                ctx.drawLinearGradient(gradient,start:CGPoint(x:center-side*reach,y:y),
-                                       end:CGPoint(x:center+side*reach,y:y),options:[])
-                ctx.restoreGState()
-            }
-        }
-    }
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        // 外缘保留玻璃高光。每段中央保持本色，两端渐变，便于看清长边和圆头上的位移。
-        let p = Capsule.pill.insetBy(dx:1.1,dy:1.1)
-        ctx.addPath(CGPath(roundedRect:p,cornerWidth:p.height/2,cornerHeight:p.height/2,transform:nil))
-        ctx.clip()
-        let edge = Capsule.pill.insetBy(dx:2,dy:2)
-        reflect(ctx,in:edge)
+        let edge = Rim.contour(1.03,power)
         if energy == 0 {
             ctx.setLineWidth(waiting ? 1.2 : 0.8)
             ctx.setStrokeColor((waiting ? NSColor.systemOrange.withAlphaComponent(0.8) :
-                                NSColor.white.withAlphaComponent(0.3 * (1 - sound))).cgColor)
-            ctx.addPath(CGPath(roundedRect:edge,cornerWidth:edge.height/2,cornerHeight:edge.height/2,transform:nil))
+                                NSColor.white.withAlphaComponent(0.3)).cgColor)
+            ctx.addPath(edge)
             ctx.strokePath()
             return
         }
         let dark = effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua
-        var colors = [(SIMD4<Float>,SIMD4<Float>)]()
+        var colors = [SIMD4<UInt8>]()
         colors.reserveCapacity(Self.samples)
         for sample in 0..<Self.samples {
             let u = Double(sample)/Double(Self.samples)
@@ -171,21 +331,26 @@ private final class Spectrum: NSView {
             let value:Float = dark ? 1 : 0.84+head*0.16
             var line = (SIMD4<Float>(repeating:1) - (SIMD4<Float>(repeating:1)-pigment)*saturation)*value
             line.w = 1
-            colors.append((line * Float(0.30+0.62*energy),pigment * Float((0.19+0.42*light.tail)*energy)))
+            let fade = Float(0.19+0.35*energy+0.13*light.tail)
+            colors.append(SIMD4<UInt8>(line*fade*255))
         }
-        for point in Self.perimeter {
-            let (line,halo) = colors[point.sample]
-            let ink = line*point.core
-            let rgba = ink + halo * (point.halo*(1-ink.w))
-            pixels[point.offset] = SIMD4<UInt8>(UInt8(rgba.x*255),UInt8(rgba.y*255),UInt8(rgba.z*255),UInt8(rgba.w*255))
-        }
+        for point in Self.perimeter { pixels[point.offset] = colors[point.sample] }
         let data = pixels.withUnsafeBytes { Data($0) }
         guard let source = CGDataProvider(data:data as CFData),
               let image = CGImage(width:Self.width,height:Self.height,bitsPerComponent:8,bitsPerPixel:32,
                 bytesPerRow:Self.width*4,space:Self.space,
                 bitmapInfo:CGBitmapInfo(rawValue:CGImageAlphaInfo.premultipliedLast.rawValue),
                 provider:source,decode:nil,shouldInterpolate:true,intent:.defaultIntent) else { return }
-        ctx.draw(image,in:bounds)
+        for (width,opacity) in [(3.9,0.22),(1.05,1.0)] {
+            ctx.saveGState()
+            ctx.addPath(edge)
+            ctx.setLineWidth(width)
+            ctx.replacePathWithStrokedPath()
+            ctx.clip()
+            ctx.setAlpha(opacity)
+            ctx.draw(image,in:bounds)
+            ctx.restoreGState()
+        }
     }
 }
 
@@ -215,10 +380,11 @@ final class Capsule: NSView {
     private var display: Accessibility
     private let glass = NSGlassEffectView(frame: Capsule.pill)
     private let frost = NSVisualEffectView(frame:.zero)
-    private let face = Bars(frame: Capsule.pill)
-    private let rim = Rim(frame: Capsule.pill)
+    private let face = ReceiptFace(frame: Capsule.pill)
+    private let rim = Rim(frame:NSRect(origin:.zero,size:Capsule.size))
     private let aura = Spectrum(frame: NSRect(origin: .zero, size: Capsule.size))
     private var lastPhase = -1.0
+    private var rimMotion = RimMotion()
 #if GLASS_STUDY
     private var alternate: NSView?
     func compare(_ mode: GlassMode) {
@@ -248,10 +414,10 @@ final class Capsule: NSView {
         display = accessibility ?? .system
         super.init(frame: NSRect(origin: .zero, size: Self.size))
         wantsLayer = true
-        // 只有背后的场景参与折射。波形与提示独立合成，避免透镜拉长声波或留下上一帧。
+        // 折射与回执分离，切换声态不会重建系统玻璃。
         let content = NSView(frame:glass.bounds)
         content.autoresizingMask = [.width,.height]
-        // 只柔化波形背后的细碎底字。遮罩渐渐退到零，保留两端原生弧面的折射。
+        // 只在回执符号出现时轻微柔化背后底字。
         content.wantsLayer = true
         content.layer?.masksToBounds = true
         content.layer?.cornerRadius = Self.pill.height/2
@@ -290,7 +456,8 @@ final class Capsule: NSView {
 #endif
         let dark = effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua
         glass.applyMaterial(glass.frame.height/2,dark:dark)
-        frost.alphaValue = dark ? 0.36 : 0.42
+        frost.alphaValue = 0.10
+        frost.isHidden = true
         needsDisplay = true
     }
     override func viewDidChangeEffectiveAppearance() {
@@ -323,32 +490,40 @@ final class Capsule: NSView {
     }
 
     var reducesMotion: Bool { display.reduceMotion }
+    static func beam(elapsed:Double,reduced:Bool) -> (position:Double,opacity:Double) {
+        guard elapsed >= 0, elapsed < 0.94 else { return (1,0) }
+        if reduced { return (0.58,0.75) }
+        func ease(_ x:Double) -> Double {
+            let t=min(1,max(0,x))
+            return t*t*(3-2*t)
+        }
+        return (-0.02+1.08*ease(elapsed/0.72),ease(elapsed/0.08)*(1-ease((elapsed-0.32)/0.62)))
+    }
     func refresh(flow: Flow, elapsed: Double, now: Double, message: String?, verified: Bool, attention:Bool = false, symbol:HUDMark? = nil) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        let box = verified ? NSMakeRect(Self.pill.midX-18, Self.pill.midY-18, 36, 36) : Self.pill
-        if glass.frame != box {
-            glass.frame = box
-            rim.frame = box
-            rim.needsDisplay = true
-            glass.cornerRadius = box.height / 2
-            glass.contentView?.layer?.cornerRadius = box.height / 2
-            needsDisplay = true
-        }
-        // 成功圆形没有长波形，撤去中央横向柔化层，避免在圆角外露出矩形。
-        frost.isHidden = verified
+        let box = Self.pill
         aura.isHidden = verified
+        let active = !verified && message == nil && !flow.settled
+        let raw = active ? flow.pressure(reduceMotion:display.reduceMotion) : .init()
+        let pressure = rimMotion.sample(raw,at:now,active:active && !display.reduceMotion)
+        if rim.power != pressure || rim.raw != raw || rim.listening != active || rim.reduced != display.reduceMotion {
+            rim.raw = raw
+            rim.reduced = display.reduceMotion
+            rim.power = pressure
+            rim.listening = active
+            rim.needsDisplay = true
+        }
         let waiting = message == nil && flow.waiting(at: now)
         let light = display.reduceMotion && !flow.settled ? 0.69 : flow.brightness(at: now)
         aura.alphaValue = light * (display.reduceTransparency ? 0.67 : 1)
         let phase = display.reduceMotion && lastPhase >= 0 ? lastPhase : flow.phase
         let energy = display.reduceMotion || message != nil ? 0 : flow.energy
-        let sound = display.reduceMotion || message != nil ? 0 : flow.reflection
-        if phase != lastPhase || aura.waiting != waiting || aura.energy != energy || aura.sound != sound {
+        if phase != lastPhase || aura.waiting != waiting || aura.energy != energy || aura.power != pressure {
+            aura.power = pressure
             aura.waiting = waiting
             aura.energy = energy
-            aura.sound = sound
             lastPhase = phase
             aura.phase = phase
             aura.needsDisplay = true
@@ -356,8 +531,7 @@ final class Capsule: NSView {
         face.reduceMotion = display.reduceMotion
         face.attention = attention
         face.highContrast = display.increaseContrast
-        face.flow = flow
-        face.now = now
+        face.elapsed = elapsed
         let front = face.superview === self ? box : glass.bounds
         if face.frame != front { face.frame = front }
 #if GLASS_STUDY
@@ -371,18 +545,18 @@ final class Capsule: NSView {
             setAccessibilityRole(.image)
             setAccessibilityLabel(message?.isEmpty == false ? message : waiting ? "等待转写" : verified ? "已写入" : "正在听写")
         }
+        frost.isHidden = mark == nil || verified || mark == .waiting || mark == .working
         face.mark = mark
         face.verified = verified
         face.needsDisplay = true
     }
 }
 
-private final class Bars: NSView {
+private final class ReceiptFace: NSView {
     var attention = false
     var highContrast = false
     var reduceMotion = false
-    var flow = Flow()
-    var now = 0.0
+    var elapsed = 0.0
     var mark: HUDMark?
     var verified = false
 #if GLASS_STUDY
@@ -411,44 +585,32 @@ private final class Bars: NSView {
     }
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        // 只清自己的透明波形层，不清离屏导出时共用的画布。
+        // 只清自己的透明前景，不清离屏导出时共用的画布。
         if window?.isVisible == true, NSGraphicsContext.current?.isDrawingToScreen == true {
             ctx.clear(bounds.intersection(dirtyRect))
         }
         if verified {
-            let path = NSBezierPath()
-            path.move(to: NSPoint(x: bounds.midX-9, y: bounds.midY))
-            path.line(to: NSPoint(x: bounds.midX-2, y: bounds.midY-7))
-            path.line(to: NSPoint(x: bounds.midX+10, y: bounds.midY+7))
-            path.lineCapStyle = .round
-            path.lineJoinStyle = .round
-            path.lineWidth = 3.2
-            ctx.setShadow(offset:CGSize(width:0,height:-0.7),blur:2.5,color:contrast.withAlphaComponent(0.74).cgColor)
-            foreground.setStroke()
-            path.stroke()
-            return
-        }
-        if let mark, mark != .waiting {
+            let beam = Capsule.beam(elapsed:elapsed,reduced:reduceMotion)
+            guard beam.opacity>0, let gradient=Self.pearl else { return }
+            ctx.saveGState()
+            let r=bounds.height/2
+            ctx.addPath(CGPath(roundedRect:bounds,cornerWidth:r,cornerHeight:r,transform:nil))
+            ctx.clip()
+            ctx.setAlpha(beam.opacity)
+            ctx.translateBy(x:bounds.width*beam.position,y:r)
+            ctx.rotate(by:0.37)
+            ctx.drawLinearGradient(gradient,start:CGPoint(x:-31,y:0),end:CGPoint(x:31,y:0),options:[])
+            ctx.restoreGState()
+        } else if let mark, mark != .waiting && mark != .working && mark != .verified {
             icon(mark,center:bounds.midX,size:attention && reduceMotion ? 23 : 19)
-            return
         }
-        let waiting = mark == .waiting
-        let center = waiting ? bounds.midX-9 : bounds.midX
-        let wave = NSBezierPath()
-        let width = 2.0
-        for (i,height) in flow.barHeights(reduceMotion:reduceMotion).enumerated() {
-            let x = center + Double(i-10) * 5
-            wave.appendRoundedRect(NSRect(x:x-width/2,y:bounds.midY-height/2,width:width,height:height),
-                                   xRadius:1,yRadius:1)
-        }
-        ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width:0,height:-0.55), blur:2.2, color:contrast.withAlphaComponent(dark ? 0.66 : 0.77).cgColor)
-        foreground.setFill()
-        wave.fill()
-        ctx.restoreGState()
-        if waiting { icon(.waiting,center:bounds.midX+58,size:14) }
     }
+    private static let pearl = CGGradient(colorsSpace:CGColorSpaceCreateDeviceRGB(),
+        colors:[0.0,0.28,0.96,0.28,0.0].map { NSColor(srgbRed:1,green:0.986,blue:0.95,alpha:$0).cgColor } as CFArray,
+        locations:[0,0.31,0.5,0.69,1])
 }
+
+
 
 @MainActor
 final class HUD {
@@ -458,6 +620,7 @@ final class HUD {
     private(set) var flow = Flow()
     private var start = 0.0
     private var ended: Double?
+    private var pearl = false
     private var hint: String?
     private var link: CADisplayLink?
     private var shake: (anchor:NSPoint, start:Double)?
@@ -526,6 +689,7 @@ final class HUD {
         flow = Flow()
         start = now
         ended = nil
+        pearl = false
         hint = message
         draw(now)
         let pointer = NSEvent.mouseLocation
@@ -552,7 +716,13 @@ final class HUD {
     }
     func show(_ message: String?, now: Double) { if ended == nil { hint = message; draw(now) } }
     func draw(_ now: Double) {
-        guard ended == nil else { return }
+        if let ended {
+            guard pearl else { return }
+            let elapsed = max(0,now-ended)
+            capsule.refresh(flow:flow,elapsed:elapsed,now:now,message:hint,verified:true)
+            if elapsed >= 0.94 { pearl = false; stopFrames() }
+            return
+        }
         flow.tick(now)
         capsule.refresh(flow:flow,elapsed:now-start,now:now,message:hint,verified:false,
                         symbol:hint == nil ? nil : .working)
@@ -563,7 +733,10 @@ final class HUD {
         stopFrames()
         flow.settle()
         let alert = attention && !verified && symbol != .review && symbol != .check
-        capsule.refresh(flow:flow,elapsed:now-start,now:now,message:message,verified:verified,attention:alert,symbol:symbol)
+        hint = message
+        pearl = verified
+        capsule.refresh(flow:flow,elapsed:0,now:now,message:message,verified:verified,attention:alert,symbol:symbol)
+        if verified && panel.isVisible && !capsule.reducesMotion { animateFrames() }
         if panel.isVisible && NSWorkspace.shared.isVoiceOverEnabled {
             NSAccessibility.post(element:capsule,notification:.announcementRequested,
                                  userInfo:[.announcement:message.isEmpty ? "已写入" : message,
@@ -575,11 +748,12 @@ final class HUD {
         }
         dismiss?.cancel()
         dismiss = Task {
-            try? await Task.sleep(nanoseconds: verified ? 830_000_000 : 2_000_000_000)
+            try? await Task.sleep(nanoseconds: verified ? 980_000_000 : 2_000_000_000)
             guard !Task.isCancelled else { return }
+            pearl = false
             stopFrames()
             panel.orderOut(nil)
         }
     }
-    func close() { ended = start; dismiss?.cancel(); stopFrames(); panel.orderOut(nil) }
+    func close() { pearl = false; ended = start; dismiss?.cancel(); stopFrames(); panel.orderOut(nil) }
 }

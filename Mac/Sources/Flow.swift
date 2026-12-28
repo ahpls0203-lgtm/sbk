@@ -96,21 +96,33 @@ struct Flow {
         speed += (goal - speed) * (1 - exp(-dt / 0.065))
         phase = (phase + speed * dt).truncatingRemainder(dividingBy: 1)
     }
-    // 中心一对 8 ms 真采样窗取峰。每向外一柱后移两窗，短促音节不被刷新跳过。
-    func barHeights(count:Int = 21,reduceMotion:Bool = false) -> [Double] {
-        guard count > 0 else { return [] }
-        return (0..<count).map { index -> Double in
-            let end = wave.count - 2 * abs(index-count/2)
-            guard end > 0 else { return 2 }
-            let pair = wave[max(0,end-2)..<end]
-            let sample:Double
-            if reduceMotion {
-                let adjacent = wave[max(0,end-5)..<min(wave.count,end+3)]
-                sample = adjacent.reduce(0,+) / Double(adjacent.count)
-            } else { sample = pair.max() ?? 0 }
-            let amplitude = pow(max(0,min(1,(sample-0.012)/0.988)),0.8)
-            return 2 + 25 * amplitude
+    struct Pressure: Equatable {
+        var center = 0.0, echo = 0.0, tip = 0.0
+        // 与玻璃轮廓逐帧同源。中心、肩部和圆端的鼓起各自决定所在位置的液面高度。
+        func surface(at x:Double) -> Double {
+            0.48*section(x)+0.26*(section(x-0.123)+section(x+0.123))
         }
+        private func section(_ x:Double) -> Double {
+            let u=abs(x)
+            let middle=(x+0.105*(center-echo))/(0.39+0.17*center)
+            let shoulder=(u-0.54-0.04*x)/(0.235+0.088*echo)
+            let end=(u-0.89)/0.24
+            let a=exp(-middle*middle), b=exp(-shoulder*shoulder), c=exp(-end*end)
+            let sum=a+b+c
+            let weight=0.5*(1+sum+sqrt((1-sum)*(1-sum)+0.026))
+            let pressure=(1.16*a*center+0.89*b*echo+0.69*c*tip)/weight
+            return 0.61+0.055*x-0.105*x*x-pressure*(1-0.085*x)
+        }
+    }
+    // 输入是连续 8 ms PCM 短窗，延时从样本位置算，保留两次刷新间的短音节。
+    func pressure(reduceMotion:Bool = false) -> Pressure {
+        guard !settled, !reduceMotion else { return Pressure() }
+        func strength(_ delay:Int) -> Double {
+            let end = wave.count - delay
+            let peak = wave[end-3..<end].max() ?? 0
+            return pow(max(0,min(1,(peak-0.018)/0.82)),0.77)
+        }
+        return Pressure(center:max(reflection,strength(0)),echo:strength(11),tip:strength(19))
     }
     func waiting(at now: Double) -> Bool {
         guard !settled, let start = voiceSince else { return false }

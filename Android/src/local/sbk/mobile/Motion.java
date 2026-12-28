@@ -5,8 +5,30 @@ final class Motion {
     float energy;
     private long voice=-10000,started=-10000,progress=-10000,last,sampled,audioAt=-10000;
     private int high;
-    final float[] wave=new float[13];
-    private final float[] history=new float[7];
+    float center,echo,tip;
+    // 与玻璃形变共用三处包络。横坐标为屏幕左右方向，正值向下。
+    static float surface(float x,float center,float echo,float tip,boolean vertical){
+        float dx=vertical?.232f:.123f;
+        float f=.48f*section(x,center,echo,tip)+.26f*(section(x-dx,center,echo,tip)+section(x+dx,center,echo,tip));
+        return vertical?.81f*f+.048f+.049f*(1-echo)*x:f;
+    }
+    private static float section(float x,float center,float echo,float tip){
+        float u=Math.abs(x);
+        float middle=(x+.105f*(center-echo))/(.39f+.17f*center);
+        float shoulder=(u-.54f-.04f*x)/(.235f+.088f*echo),end=(u-.89f)/.24f;
+        float a=(float)Math.exp(-middle*middle);
+        float b=(float)Math.exp(-shoulder*shoulder);
+        float c=(float)Math.exp(-end*end);
+        float sum=a+b+c;
+        float weight=.5f*(1+sum+(float)Math.sqrt((1-sum)*(1-sum)+.026f));
+        float pressure=(1.16f*a*center+.89f*b*echo+.69f*c*tip)/weight;
+        return .61f+.055f*x-.105f*x*x-pressure*(1-.085f*x);
+    }
+    float phase(){ return phase; }
+    private final float[] history=new float[20];
+    private static float power(float value){
+        return (float)Math.pow(Math.max(0,value-.016f),.74);
+    }
     void audio(float value,long now) {
         if(!Float.isFinite(value)) return;
         value=(float)Math.pow(Math.max(0,Math.min(1,value)),1.8);
@@ -38,18 +60,16 @@ final class Motion {
         last=now;
         float target=now-audioAt<=55?input:0, before=level;
         level+=(target-level)*(1-(float)Math.exp(-dt/(target>level?35f:130f)));
-        // 声波从中线向两侧传播约 100 毫秒，和文字亮芯各自计时。
-        if(now-sampled>120) sampled=now-dt;
-        while(now-sampled>=17){
-            sampled+=17;
-            System.arraycopy(history,1,history,0,history.length-1);
-            history[6]=before+(level-before)*Math.max(0,1-(now-sampled)/(float)Math.max(1,dt));
+        // 以短窗历史采样肩部与端部。停帧后清掉过期历史，不在恢复时播放积压反馈。
+        if(now-sampled>200){ sampled=now-dt; java.util.Arrays.fill(history,0); }
+        while(now-sampled>=8){
+            sampled+=8;
+            System.arraycopy(history,0,history,1,history.length-1);
+            history[0]=before+(level-before)*Math.max(0,1-(now-sampled)/(float)Math.max(1,dt));
         }
-        for(int i=0;i<wave.length;i++){
-            int distance=Math.abs(i-6);
-            float sample=reduced || distance==0?level:history[6-distance];
-            wave[i]=(float)Math.pow(Math.max(0,sample-.016f),.74);
-        }
+        center=power(level);
+        echo=power(history[11]);
+        tip=power(history[19]);
         // 声音推动整圈，返字仅在新增时加速。两种信号独立衰减，停录前不依赖中间稿。
         float a=Math.max(0,Math.min(1,(320-(now-voice))/220f));
         float sound=a*a*(3-2*a);

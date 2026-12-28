@@ -6,5 +6,6 @@ public interface Capture {
         void failed();
     }
     boolean start(String id, Link link, Listener listener);
+    default boolean silenced(){ return false; }
     void stop();
 }

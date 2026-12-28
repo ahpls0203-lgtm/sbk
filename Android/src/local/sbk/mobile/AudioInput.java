@@ -9,9 +9,11 @@ final class AudioInput implements Capture {
     private final Handler ui=new Handler(Looper.getMainLooper());
     private volatile AtomicBoolean active;
     private AudioRecord recorder;
+    private boolean intercepted;
 
     @Override public synchronized boolean start(String id,Link link,Listener listener) {
         if (active!=null || link.status()!=Link.Status.READY) return false;
+        intercepted=false;
         int min=AudioRecord.getMinBufferSize(16000,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT);
         if(min<=0) return false;
         try {
@@ -37,10 +39,7 @@ final class AudioInput implements Capture {
                 int count=source.read(block,0,block.length,AudioRecord.READ_BLOCKING);
                 if(!token.get()) return;
                 if(count<=0 || (count&1)!=0) break;
-                if(seq%25==0){
-                    AudioRecordingConfiguration config=source.getActiveRecordingConfiguration();
-                    if(config!=null && config.isClientSilenced()) break;
-                }
+                if(seq%5==0 && silenced()) break;
                 double energy=0;
                 for(int i=0;i<count;i+=2){
                     int sample=(block[i]&255)|(block[i+1]<<8);
@@ -55,6 +54,14 @@ final class AudioInput implements Capture {
             }
         } catch(RuntimeException e){ /* 交由主线程统一标记中断并释放。 */ }
         if(token.get()) ui.post(()->{ if(token.get()) listener.failed(); });
+    }
+    @Override public synchronized boolean silenced(){
+        if(recorder==null || intercepted) return true;
+        try {
+            AudioRecordingConfiguration config=recorder.getActiveRecordingConfiguration();
+            intercepted=config!=null && config.isClientSilenced();
+        } catch(RuntimeException ex){ intercepted=true; }
+        return intercepted;
     }
     @Override public synchronized void stop() {
         if(active!=null) active.set(false);

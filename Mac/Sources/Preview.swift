@@ -85,7 +85,7 @@ enum Preview {
         recording.settle()
         for (name, result) in [("已复制",Outcome.copied),("待核对",.uncertain),("待核对已备板",.uncertainCopied),("仅暂存",.stored),
                                ("待核对保留新复制",.uncertainNewerCopy),("敏感输入",.protected),("保留新复制",.newerCopy),("已核验",.verified)] {
-            capsule.refresh(flow:recording,elapsed:now,now:now,message:Session.deliveryHint(result),
+            capsule.refresh(flow:recording,elapsed:0.36,now:now,message:Session.deliveryHint(result),
                             verified:result == .verified,attention:result.needsAttention,symbol:Session.mark(result))
             try render(canvas,to:root.appendingPathComponent(name + ".png"))
             try render(canvas,to:root.appendingPathComponent(name + "-深色.png"),dark:true)

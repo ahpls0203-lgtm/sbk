@@ -9,70 +9,184 @@ import android.provider.Settings;
 import android.view.*;
 import android.widget.Toast;
 
-// 只管理悬浮入口。没有采音器、不接触剪贴板，点击只能唤起前台页面。
-public final class Bubble extends Service {
-    private static final String CHANNEL="voicepen-bubble";
-    static volatile boolean visible;
+// 只接管前台明确交出的同一条连接和采集会话。系统重建、外部 Intent 均不能开录。
+public final class Bubble extends Service implements Phone.UI {
+    private static final String CHANNEL="voicepen-dictation";
+    private static final int NOTICE=11;
+    static boolean visible;
     static int tone;
-    private static long tapTime=-10000;
-    private static boolean appVisible;
-    private static java.lang.ref.WeakReference<View> overlayView=new java.lang.ref.WeakReference<>(null);
-    static void foreground(boolean showing){
-        appVisible=showing;
-        View view=overlayView.get();
-        if(view!=null) view.setVisibility(showing?View.GONE:View.VISIBLE);
+    private static Bubble running;
+    private static java.lang.ref.WeakReference<MainActivity> request=new java.lang.ref.WeakReference<>(null);
+    private static long token;
+    private java.lang.ref.WeakReference<MainActivity> owner;
+    private boolean appVisible=true;
+    private Phone phone;
+    private Cues cues;
+    private final Handler ui=new Handler(Looper.getMainLooper());
+    private Motion motion=new Motion();
+    private Phone.Cue cue;
+    private long feedbackAt,started,lastAudio;
+    private Phone.Mode previous;
+    private String waitingFor,caption;
+    private final Runnable timeout=()->{if(waitingFor!=null) phone.failed(waitingFor);};
+    private final BroadcastReceiver screen=new BroadcastReceiver(){
+        @Override public void onReceive(Context c,Intent event){ shutdown(null); }
+    };
+    private boolean watching;
+    static Phone shared(){ return running==null?null:running.phone; }
+    static void cancelRequest(MainActivity app){if(request.get()==app) request.clear();}
+    static void closeFor(MainActivity app){
+        cancelRequest(app);
+        if(running!=null && running.owner.get()==app) running.shutdown(null);
+    }
+    static void enter(MainActivity app){
+        Bubble b=running;
+        if(b==null || b.phone!=app.phone) return;
+        b.owner=new java.lang.ref.WeakReference<>(app);
+        b.appVisible=true;
+        b.bubble.setVisibility(View.GONE);
+        b.cues.close();
+        b.ui.removeCallbacks(b.timeout);
+        b.waitingFor=null;
+        b.phone.present(app);
+        b.notifyState();
+    }
+    static boolean leave(MainActivity app){
+        Bubble b=running;
+        if(b==null || b.phone!=app.phone) return false;
+        if(b.owner.get()!=app) return true;
+        if(!b.permitted() || !b.phone.ready()){ b.shutdown(null); return false; }
+        b.appVisible=false;
+        b.previous=null;
+        b.cue=null;
+        if(app.getPreferences(MODE_PRIVATE).getBoolean("sounds",true)) b.cues.prepare();
+        b.bubble.setVisibility(View.VISIBLE);
+        b.ui.post(b.reflow);
+        b.phone.present(b);
+        return true;
+    }
+    static boolean detach(MainActivity app){
+        if(shared()!=app.phone) return false;
+        if(running.owner.get()==app) running.owner.clear();
+        return true;
     }
     private WindowManager manager;
     private View bubble;
     private WindowManager.LayoutParams layout;
+    // 左上角可移动范围，边界包含悬浮键完整热区。以窗口为原点，避免重复计算系统栏。
+    private final Rect travel=new Rect();
+    private final Runnable reflow=()->{ if(running==this) fitWindow(false); };
+    @Override public void onConfigurationChanged(android.content.res.Configuration config){
+        super.onConfigurationChanged(config);
+        if(bubble==null) return;
+        cancelTouch(bubble);
+        ui.removeCallbacks(reflow);
+        ui.post(reflow);
+    }
+    private boolean fitWindow(boolean initial){
+        WindowMetrics metrics=manager.getCurrentWindowMetrics();
+        Rect bounds=metrics.getBounds();
+        Insets safe=metrics.getWindowInsets().getInsetsIgnoringVisibility(
+                WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout()|WindowInsets.Type.mandatorySystemGestures());
+        int right=Math.max(safe.left,bounds.width()-safe.right-layout.width);
+        int bottom=Math.max(safe.top,bounds.height()-safe.bottom-layout.height);
+        if(!initial && travel.left==safe.left && travel.top==safe.top && travel.right==right && travel.bottom==bottom) return false;
+        boolean left=!initial && layout.x<travel.exactCenterX();
+        float fraction=initial || travel.height()==0?.5f:(layout.y-travel.top)/(float)travel.height();
+        travel.set(safe.left,safe.top,right,bottom);
+        layout.x=left?travel.left:travel.right;
+        layout.y=travel.top+Math.round(travel.height()*Math.max(0,Math.min(1,fraction)));
+        if(!initial){
+            cancelTouch(bubble);
+            try { manager.updateViewLayout(bubble,layout); }
+            catch(RuntimeException ex){ shutdown("悬浮键位置不可用，已停止悬浮听写"); }
+        }
+        return true;
+    }
     private float startX,startY;
     private int initialX,initialY;
     private boolean moved;
     private int pointer=MotionEvent.INVALID_POINTER_ID;
-    static boolean takeTap(){ return takeDeadline()!=0; }
-    static long takeDeadline(){
-        long time=tapTime;
-        tapTime=-10000;
-        long age=SystemClock.uptimeMillis()-time;
-        return age>=0 && age<2500 ? time+2500 : 0;
-    }
-    static void toggle(Activity app,boolean enabled){
-        Intent service=new Intent(app,Bubble.class);
-        if(!enabled){ app.stopService(service); return; }
+    static void toggle(MainActivity app,boolean enabled){
+        if(!enabled){ closeFor(app); return; }
+        if(running!=null || !app.allowSide()){
+            app.notice("请先连接 Mac 并结束当前操作");return;
+        }
         if(!Settings.canDrawOverlays(app)){
-            Toast.makeText(app,"允许显示在其他应用上层后，请返回再次开启",Toast.LENGTH_LONG).show();
+            app.notice("请允许显示在其他应用上层，返回后再次开启");
             try {
                 app.startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+app.getPackageName())));
-            } catch(ActivityNotFoundException ex) {
-                Toast.makeText(app,"此设备不支持悬浮权限入口",Toast.LENGTH_SHORT).show();
-            }
+            } catch(ActivityNotFoundException ex){ app.notice("此设备不支持悬浮权限入口"); }
             return;
         }
-        try { app.startForegroundService(service); }
-        catch(RuntimeException ex){ Toast.makeText(app,"系统未允许悬浮键",Toast.LENGTH_SHORT).show(); }
+        if(!app.speechAllowed()){
+            app.requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO},15);return;
+        }
+        if(Build.VERSION.SDK_INT>=33 && app.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=
+                android.content.pm.PackageManager.PERMISSION_GRANTED){
+            app.requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},15);return;
+        }
+        request=new java.lang.ref.WeakReference<>(app);
+        try { app.startForegroundService(new Intent(app,Bubble.class).putExtra("request",++token)); }
+        catch(RuntimeException ex){ request.clear(); app.notice("系统未允许悬浮听写"); }
+    }
+    private boolean permitted(){
+        KeyguardManager lock=getSystemService(KeyguardManager.class);
+        PowerManager power=getSystemService(PowerManager.class);
+        NotificationManager notices=getSystemService(NotificationManager.class);
+        NotificationChannel channel=notices.getNotificationChannel(CHANNEL);
+        return (Build.VERSION.SDK_INT<33 || checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)==
+                android.content.pm.PackageManager.PERMISSION_GRANTED) &&
+                lock!=null && !lock.isKeyguardLocked() && power!=null && power.isInteractive() &&
+                checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)==android.content.pm.PackageManager.PERMISSION_GRANTED &&
+                Settings.canDrawOverlays(this) && notices.areNotificationsEnabled() &&
+                channel!=null && channel.getImportance()!=NotificationManager.IMPORTANCE_NONE;
+    }
+    private Notification note(String state){
+        PendingIntent stop=PendingIntent.getService(this,0,new Intent(this,Bubble.class).setAction("close"),
+                PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
+        return new Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.voicepen)
+                .setContentTitle(MainActivity.APP_NAME+" · 悬浮听写").setContentText(state)
+                .setVisibility(Notification.VISIBILITY_PRIVATE).setOngoing(true).setOnlyAlertOnce(true).setDeleteIntent(stop)
+                .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+                .addAction(new Notification.Action.Builder(null,"停止悬浮听写",stop).build()).build();
     }
     @Override public IBinder onBind(Intent intent){ return null; }
     @Override public int onStartCommand(Intent intent,int flags,int id){
-        if(intent==null || "close".equals(intent.getAction()) || !Settings.canDrawOverlays(this)){
-            if(bubble!=null) cancelTouch(bubble);
-            stopSelf();return START_NOT_STICKY;
+        if(intent==null || "close".equals(intent.getAction())){
+            request.clear();shutdown(null);return START_NOT_STICKY;
         }
-        if(visible) return START_NOT_STICKY;
+        if(running!=null) return START_NOT_STICKY;
+        MainActivity app=request.get();
+        if(app==null || token!=intent.getLongExtra("request",-1) || !app.allowSide()){
+            stopSelf(id);return START_NOT_STICKY;
+        }
+        owner=request;
+        request=new java.lang.ref.WeakReference<>(null);
         try {
             NotificationManager notices=getSystemService(NotificationManager.class);
-            notices.createNotificationChannel(new NotificationChannel(CHANNEL,"悬浮语音键",NotificationManager.IMPORTANCE_LOW));
-            PendingIntent close=PendingIntent.getService(this,0,new Intent(this,Bubble.class).setAction("close"),
-                    PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
-            Notification note=new Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.voicepen)
-                .setContentTitle(MainActivity.APP_NAME+" · 悬浮键已开启").setContentText("轻点进入听写，拖动调整位置")
-                .setOngoing(true).addAction(new Notification.Action.Builder(null,"关闭",close).build()).build();
-            startForeground(11,note);
+            notices.createNotificationChannel(new NotificationChannel(CHANNEL,"悬浮听写",NotificationManager.IMPORTANCE_LOW));
+            if(!permitted()){app.notice("请开启通知和麦克风权限后重试");stopSelf();return START_NOT_STICKY;}
+            startForeground(NOTICE,note("已就绪 · 轻点竖键才会收音"),
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+            phone=app.phone;
+            cues=new Cues(this);
+            IntentFilter lock=new IntentFilter(Intent.ACTION_SCREEN_OFF);
+            if(Build.VERSION.SDK_INT>=33) registerReceiver(screen,lock,Context.RECEIVER_NOT_EXPORTED);
+            else registerReceiver(screen,lock);
+            watching=true;
             Display display=getSystemService(android.hardware.display.DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
             Context overlay=createDisplayContext(display).createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,null);
             manager=overlay.getSystemService(WindowManager.class);
             Glass glass=new Glass(getResources().getDisplayMetrics().density);
             int size=Math.round(glass.d(65));
             bubble=new View(overlay){
+                @Override public WindowInsets onApplyWindowInsets(WindowInsets insets){
+                    // 窗口内的 insets 可能已被裁成零。等这一轮布局完成后读取整屏有效范围。
+                    ui.removeCallbacks(reflow);
+                    ui.post(reflow);
+                    return super.onApplyWindowInsets(insets);
+                }
                 @Override public void onWindowFocusChanged(boolean focused){
                     super.onWindowFocusChanged(focused);
                     if(!focused) cancelTouch(this);
@@ -94,44 +208,120 @@ public final class Bubble extends Service {
                     super.onDetachedFromWindow();
                 }
                 @Override protected void onDraw(Canvas canvas){
-                    float center=getWidth()/2f,r=glass.d(14);
                     glass.dark=tone==2 || (tone==0 && (getResources().getConfiguration().uiMode &
                             android.content.res.Configuration.UI_MODE_NIGHT_MASK)==android.content.res.Configuration.UI_MODE_NIGHT_YES);
-                    glass.pill(canvas,center,center,r,isPressed(),false);
+                    boolean reduced=!android.animation.ValueAnimator.areAnimatorsEnabled();
+                    long now=SystemClock.uptimeMillis(),elapsed=now-feedbackAt;
+                    boolean live=phone.receiving();
+                    boolean flash=cue!=null && elapsed<(cue==Phone.Cue.VERIFIED?940:1400);
+                    if(live) motion.frame(now,reduced);
+                    glass.liquid(canvas,getWidth()/2f,getHeight()/2f,glass.d(13),true,isPressed(),
+                            live?motion:null,phone.busy() || phone.mode==Phone.Mode.RECORDING&&!live,
+                            flash?cue:null,elapsed,reduced);
+                    if(!reduced && (live || flash && cue==Phone.Cue.VERIFIED)) postInvalidateOnAnimation();
                 }
             };
-            bubble.setContentDescription(MainActivity.APP_NAME+" 悬浮语音键");
+            bubble.setContentDescription(MainActivity.APP_NAME+" 悬浮听写");
             bubble.setSoundEffectsEnabled(false);
             bubble.setOnClickListener(v->{
-                if(!visible || v!=bubble || appVisible || v.getVisibility()!=View.VISIBLE ||
-                        getSystemService(KeyguardManager.class).isKeyguardLocked()) return;
-                tapTime=SystemClock.uptimeMillis();
-                try {
-                    startActivity(new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|
-                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT|Intent.FLAG_ACTIVITY_SINGLE_TOP));
-                } catch(RuntimeException ex) {
-                    tapTime=-10000;
-                    Toast.makeText(this,"请从桌面打开"+MainActivity.APP_NAME,Toast.LENGTH_SHORT).show();
-                }
+                if(running!=this || v!=bubble || appVisible || !v.isShown()) return;
+                if(!speechAllowed()){ shutdown("连接或权限失效，已关闭悬浮听写");return; }
+                phone.sideTap();
             });
             bubble.setOnTouchListener((view,event)->touch(view,event,glass));
-            layout=new WindowManager.LayoutParams(size,size,WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            layout=new WindowManager.LayoutParams(size,Math.round(glass.d(82)),WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                     PixelFormat.TRANSLUCENT);
-            layout.gravity=Gravity.TOP|Gravity.START;
-            Rect bounds=manager.getCurrentWindowMetrics().getBounds();
-            layout.x=bounds.width()-size;
-            layout.y=bounds.height()/2;
-            overlayView=new java.lang.ref.WeakReference<>(bubble);
-            foreground(appVisible);
+            layout.gravity=Gravity.TOP|Gravity.LEFT;
+            layout.setFitInsetsTypes(0);
+            layout.layoutInDisplayCutoutMode=WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            fitWindow(true);
+            bubble.setVisibility(View.GONE);
             manager.addView(bubble,layout);
+            running=this;
             visible=true;
+            app.notice("悬浮听写已就绪，切到其他应用后轻点竖键开始");
+            ui.post(watch);
         } catch(RuntimeException e){
-            Toast.makeText(this,"悬浮键未开启，请检查系统限制",Toast.LENGTH_SHORT).show();
-            stopSelf();
+            app.notice("悬浮听写未开启，请检查麦克风、通知和悬浮权限");
+            shutdown(null);
         }
         return START_NOT_STICKY;
     }
+
+    private final Runnable watch=new Runnable(){
+        public void run(){
+            if(running!=Bubble.this) return;
+            if(!permitted() || !phone.ready()){
+                shutdown("权限或连接中断，悬浮听写已关闭");return;
+            }
+            if(!appVisible && phone.mode==Phone.Mode.RECORDING &&
+                    SystemClock.uptimeMillis()-Math.max(started,lastAudio)>5000) phone.failed(phone.pending);
+            ui.postDelayed(this,phone.mode==Phone.Mode.RECORDING?300:1000);
+        }
+    };
+    @Override public boolean speechAllowed(){return running==this && !appVisible && phone.ready() && permitted();}
+    private void notifyState(){
+        if(running!=this) return;
+        String state=appVisible?"竖键已隐藏 · 切到其他应用后可用":
+                phone.receiving()?"正在收音 · 再点竖键发送原文":
+                phone.mode==Phone.Mode.RECORDING?"正在准备 · 点按取消":
+                phone.mode==Phone.Mode.DRAINING?"收尾中 · 点按取消":
+                phone.busy()?"等待 Mac 回执，请勿重发":phone.editing()?"有手机草稿，请回到言漾 VoxRipple 核对":
+                "已就绪 · 轻点竖键开始，拖动可移位";
+        if(state.equals(caption)) return;
+        caption=state;
+        bubble.setStateDescription(state);
+        try {getSystemService(NotificationManager.class).notify(NOTICE,note(state));}
+        catch(RuntimeException ex){ui.post(()->shutdown("通知不可用，已停止悬浮听写"));}
+    }
+    @Override public void update(){
+        if(running!=this || appVisible) return;
+        if(!phone.ready()){
+            ui.post(()->shutdown("Mac 已断开，悬浮听写已关闭"));return;
+        }
+        if(previous!=phone.mode){
+            previous=phone.mode;
+            cue=null;
+            if(previous==Phone.Mode.RECORDING){
+                cues.silence();
+                motion=new Motion();
+                started=SystemClock.uptimeMillis();
+            }
+        }
+        if(phone.mode==Phone.Mode.RECORDING) motion.update(phone.text,SystemClock.uptimeMillis());
+        String id=phone.busy()?phone.pending:null;
+        if(!java.util.Objects.equals(id,waitingFor)){
+            ui.removeCallbacks(timeout);
+            waitingFor=id;
+            if(id!=null) ui.postDelayed(timeout,30000);
+        }
+        notifyState();
+        bubble.invalidate();
+    }
+    @Override public void level(float value){
+        if(running!=this || appVisible) return;
+        lastAudio=SystemClock.uptimeMillis();
+        motion.audio(value,lastAudio);
+        bubble.invalidate();
+    }
+    @Override public void feedback(Phone.Cue value){
+        if(running!=this || appVisible || !permitted()) return;
+        boolean opening=value==Phone.Cue.START || value==Phone.Cue.LOCAL;
+        if(opening) notifyState();
+        cues.play(value);
+        cue=opening?null:value;
+        feedbackAt=SystemClock.uptimeMillis();
+        bubble.performHapticFeedback(opening || value==Phone.Cue.VERIFIED?
+                HapticFeedbackConstants.CONFIRM:HapticFeedbackConstants.CONTEXT_CLICK);
+        bubble.invalidate();
+        if(cue!=null) bubble.postInvalidateDelayed(cue==Phone.Cue.VERIFIED?940:1400);
+    }
+    @Override public void notice(String message){
+        if(running==this && !appVisible) Toast.makeText(this,message,Toast.LENGTH_SHORT).show();
+    }
+    @Override public void requirePairing(){notice("请回到言漾 VoxRipple 连接 Mac");}
+
     private void cancelTouch(View v){
         pointer=MotionEvent.INVALID_POINTER_ID;
         moved=false;
@@ -146,6 +336,8 @@ public final class Bubble extends Service {
             cancelTouch(v);
             return true;
         }
+        // 系统配置和触摸可能交错到达。若坐标系刚变，旧抬手不能启动或结束录音。
+        if(action!=MotionEvent.ACTION_MOVE && fitWindow(false)) return true;
         float x=event.getRawX(),y=event.getRawY();
         float px=event.getX(),py=event.getY();
         int width=v.getWidth()>0?v.getWidth():layout.width;
@@ -166,9 +358,8 @@ public final class Bubble extends Service {
         if(Math.hypot(x-startX,y-startY)>ViewConfiguration.get(this).getScaledTouchSlop()) moved=true;
         if(moved || !inside) v.setPressed(false);
         if(moved){
-            Rect screen=manager.getCurrentWindowMetrics().getBounds();
-            layout.x=Math.max(0,Math.min(screen.width()-layout.width,initialX+Math.round(x-startX)));
-            layout.y=Math.max(0,Math.min(screen.height()-layout.height,initialY+Math.round(y-startY)));
+            layout.x=Math.max(travel.left,Math.min(travel.right,initialX+Math.round(x-startX)));
+            layout.y=Math.max(travel.top,Math.min(travel.bottom,initialY+Math.round(y-startY)));
             try{ manager.updateViewLayout(bubble,layout); }
             catch(RuntimeException ex){ cancelTouch(v);stopSelf();return true; }
         }
@@ -177,18 +368,42 @@ public final class Bubble extends Service {
             cancelTouch(v);
             if(tap) v.performClick();
         } else {
-            if(v.isPressed()) glass.touchLight(px/width,py/height);
+            if(v.isPressed()) glass.touchLight(py/height,1-px/width);
             v.invalidate();
         }
         return true;
     }
-    @Override public void onDestroy(){
-        visible=false;
-        if(bubble!=null) cancelTouch(bubble);
-        overlayView.clear();
-        tapTime=-10000;
-        if(bubble!=null && bubble.isAttachedToWindow()) manager.removeView(bubble);
+    private void shutdown(String reason){
+        release();
+        if(reason!=null) Toast.makeText(this,reason,Toast.LENGTH_SHORT).show();
+        stopSelf();
+    }
+    private void release(){
+        if(running==this){
+            running=null;
+            visible=false;
+            MainActivity app=owner.get();
+            phone.background();
+            if(phone.pending!=null) phone.failed(phone.pending);
+            if(app==null || app.isDestroyed()) phone.close();
+            else {
+                if(!appVisible && phone.link instanceof Direct) ((Direct)phone.link).disconnect();
+                phone.present(app);
+            }
+        }
+        if(bubble!=null){
+            cancelTouch(bubble);
+            if(bubble.isAttachedToWindow()) try {manager.removeView(bubble);}
+            catch(IllegalArgumentException ignored){ /* 撤权时系统可能已先移除窗口。 */ }
+            bubble=null;
+        }
+        if(watching){unregisterReceiver(screen);watching=false;}
+        if(cues!=null) cues.close();
+        ui.removeCallbacksAndMessages(null);
         stopForeground(STOP_FOREGROUND_REMOVE);
+    }
+    @Override public void onDestroy(){
+        release();
         super.onDestroy();
     }
 }

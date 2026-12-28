@@ -37,7 +37,6 @@ public class MainActivity extends Activity implements Phone.UI {
     private Scanner scanner;
     private boolean scanAfterGrant;
     private boolean sticky;
-    private long tapUntil;
     private int retries;
     private ConnectivityManager.NetworkCallback networks;
     private void watchNetwork(){
@@ -67,9 +66,6 @@ public class MainActivity extends Activity implements Phone.UI {
         catch(RuntimeException ignored){ }
         networks=null;
     }
-    private final Runnable expireTap=()->{
-        if(tapUntil!=0){ clearTap(); notice("连接较慢，未开始听写"); }
-    };
     private final Runnable reconnect=this::resumeConnection;
     private TextView statusText;
     private final Handler ui=new Handler(Looper.getMainLooper());
@@ -82,7 +78,6 @@ public class MainActivity extends Activity implements Phone.UI {
         @Override public void onReceive(Context context, Intent intent){
             if(Intent.ACTION_SCREEN_OFF.equals(intent.getAction())){
                 cues.silence();
-                clearTap();
                 ui.removeCallbacks(reconnect);
                 home.resetTouch();
                 phone.background();
@@ -110,22 +105,26 @@ public class MainActivity extends Activity implements Phone.UI {
         try {
             site=new Wire.RelaySite(new String(asset("endpoint.txt",262),StandardCharsets.US_ASCII),asset("server.der",65536));
         } catch(IOException|GeneralSecurityException ignored){ /* 未预置有效站点时保留直连。 */ }
-        return new Direct(new PhoneKeys(this),action->ui.post(action),site);
+        Handler events=new Handler(Looper.getMainLooper());
+        return new Direct(new PhoneKeys(getApplicationContext()),events::post,site);
     }
     protected Capture createCapture() { return new AudioInput(); }
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().setDecorFitsSystemWindows(false);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        link=createLink();
+        // 前台与悬浮共用同一会话，避免重连、第二条麦路或重建后重发。
+        phone=Bubble.shared();
+        boolean reuse=phone!=null;
+        link=reuse?phone.link:createLink();
         cues=new Cues(this);
         soundEnabled=getPreferences(MODE_PRIVATE).getBoolean("sounds",true);
-        phone=new Phone(link,createCapture(),this);
+        if(!reuse) phone=new Phone(link,createCapture(),this);
         home=new Home(this);
         setContentView(home);
         refreshTheme();
         sticky=getPreferences(MODE_PRIVATE).getBoolean("resume",true);
-        if(link instanceof Direct){
+        if(!reuse && link instanceof Direct){
             Direct direct=(Direct)link;
             SharedPreferences prefs=getPreferences(MODE_PRIVATE);
             if(direct.paired() && direct.binding().equals(prefs.getString("routePeer",""))){
@@ -134,18 +133,17 @@ public class MainActivity extends Activity implements Phone.UI {
                 } else if(prefs.getBoolean("useRemote",false) && !direct.route(prefs.getString("remote",""))) enableResume(false);
             }
         }
-        phone.attach();
+        if(!reuse) phone.attach();
         if(Build.VERSION.SDK_INT>=33) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,()->{
-                    clearTap();
                     if(phone.mode==Phone.Mode.IDLE) finish(); else phone.cancel();
                 });
         }
     }
     @Override protected void onStart() {
         super.onStart();
-        Bubble.foreground(true);
+        Bubble.enter(this);
         watchNetwork();
         getWindowManager().addCrossWindowBlurEnabledListener(blurListener);
         IntentFilter filter=new IntentFilter(Intent.ACTION_SCREEN_OFF);
@@ -157,19 +155,21 @@ public class MainActivity extends Activity implements Phone.UI {
         foreground=true;
         if(soundEnabled) cues.prepare();
         if(sheet!=null && sheet.isShowing()) sheet.dismiss();
-        // 仅消费本进程悬浮键的一次性轻点，外部 Intent 参数不能触发收音。
         retries=0;
         resumeConnection();
-        home.post(()->{ consumeTap(); pendingScan(); });
-    }
-    @Override protected void onNewIntent(Intent intent) {
-        super.onNewIntent(intent);
-        home.post(this::consumeTap);
+        home.post(this::pendingScan);
     }
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
-        if(!focused){ clearTap(); cancelImage("已取消图片传输"); if(home!=null) home.resetTouch(); }
-        else if(home!=null) home.post(this::consumeTap);
+        if(!focused){ cancelImage("已取消图片传输"); if(home!=null) home.resetTouch(); }
+    }
+    boolean allowSide(){
+        return foreground && !isFinishing() && !isDestroyed() && unlocked() &&
+                phone.ready() && phone.mode==Phone.Mode.IDLE;
+    }
+    @Override public boolean speechAllowed(){
+        return foreground && unlocked() &&
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED;
     }
     private boolean unlocked(){
         KeyguardManager lock=getSystemService(KeyguardManager.class);
@@ -181,47 +181,10 @@ public class MainActivity extends Activity implements Phone.UI {
         if(foreground && !isFinishing() && sticky && link instanceof Direct &&
                 link.status()==Link.Status.OFFLINE && unlocked()) ((Direct)link).connect(null);
     }
-    private void clearTap(){
-        Bubble.takeTap();
-        tapUntil=0;
-        ui.removeCallbacks(expireTap);
-    }
-    @Override public boolean dispatchTouchEvent(MotionEvent event){
-        if(event.getActionMasked()==MotionEvent.ACTION_DOWN) clearTap();
-        return super.dispatchTouchEvent(event);
-    }
-    private void consumeTap() {
-        if(!foreground || !hasWindowFocus() || isFinishing()) return;
-        long deadline=Bubble.takeDeadline();
-        if(deadline==0) return;
-        if(phone.mode!=Phone.Mode.IDLE || !unlocked()) return;
-        if(!sticky || !(link instanceof Direct) || !((Direct)link).paired()){ settings(); return; }
-        if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED){
-            notice("请在"+APP_NAME+" 中点语音键，允许使用麦克风"); return;
-        }
-        tapUntil=deadline;
-        ui.postAtTime(expireTap,tapUntil);
-        finishTap();
-    }
-    private void finishTap(){
-        if(tapUntil==0) return;
-        if(!foreground || !sticky || !hasWindowFocus() || isFinishing() || !unlocked() ||
-                !Bubble.visible || phone.mode!=Phone.Mode.IDLE || SystemClock.uptimeMillis()>=tapUntil ||
-                checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED){
-            clearTap();return;
-        }
-        if(phone.ready()){
-            clearTap();
-            phone.record();
-        } else if(phone.status!=Link.Status.CONNECTING){
-            clearTap();
-            notice("连接未就绪，未开始听写");
-        }
-    }
     @Override protected void onPause() {
         foreground=false;
         cues.close();
-        clearTap();
+        Bubble.cancelRequest(this);
         ui.removeCallbacks(reconnect);
         closeScan();
         home.resetTouch();
@@ -229,9 +192,11 @@ public class MainActivity extends Activity implements Phone.UI {
         super.onPause();
     }
     @Override protected void onStop() {
-        Bubble.foreground(false);
         unwatchNetwork();
-        if(link instanceof Direct) ((Direct)link).disconnect();
+        if(Bubble.leave(this)){
+            ui.removeCallbacks(deadline);
+            waitingFor=null;
+        } else if(link instanceof Direct) ((Direct)link).disconnect();
         unregisterReceiver(screenOff);
         getWindowManager().removeCrossWindowBlurEnabledListener(blurListener);
         super.onStop();
@@ -241,7 +206,7 @@ public class MainActivity extends Activity implements Phone.UI {
         ui.removeCallbacksAndMessages(null);
         if (sheet!=null) sheet.dismiss();
         if (toast!=null) toast.cancel();
-        phone.close();
+        if(!Bubble.detach(this)) phone.close();
         super.onDestroy();
     }
     @Override public void onConfigurationChanged(Configuration next) {
@@ -250,7 +215,6 @@ public class MainActivity extends Activity implements Phone.UI {
         home.requestLayout();
     }
     @Override @SuppressWarnings("deprecation") public void onBackPressed() {
-        clearTap();
         if(phone.mode!=Phone.Mode.IDLE) phone.cancel(); else super.onBackPressed();
     }
     boolean dark() {
@@ -293,7 +257,7 @@ public class MainActivity extends Activity implements Phone.UI {
                 retries=Math.min(retries+1,5);
             }
         }
-        if(tapUntil!=0) home.post(this::finishTap);
+        if(phone.status!=Link.Status.READY) Bubble.closeFor(this);
         if(sheet!=null && sheet.isShowing() && pairing!=null) refreshPairing();
         String id=phone.busy()?phone.pending:null;
         if(!java.util.Objects.equals(waitingFor,id)) {
@@ -339,6 +303,8 @@ public class MainActivity extends Activity implements Phone.UI {
             scanAfterGrant=grants.length>0 && grants[0]==PackageManager.PERMISSION_GRANTED;
             home.post(()->{if(scanAfterGrant) pendingScan(); else notice("未允许相机，可手动输入配对码");});
         }
+        if(code==15) home.post(()->notice(grants.length>0 && grants[0]==PackageManager.PERMISSION_GRANTED ?
+                "授权后请再次开启悬浮听写":"权限未开启，悬浮听写未启动"));
         if(code==11) home.post(()->notice(grants.length>0 && grants[0]==PackageManager.PERMISSION_GRANTED ?
                 "麦克风已允许，请轻点开始":"未允许麦克风，未录音"));
     }
@@ -512,7 +478,7 @@ public class MainActivity extends Activity implements Phone.UI {
         showSheet("输入配对码",column);
     }
     private void enableResume(boolean on){
-        if(!on){ clearTap();ui.removeCallbacks(reconnect); }
+        if(!on){ Bubble.closeFor(this);ui.removeCallbacks(reconnect); }
         sticky=on;
         getPreferences(MODE_PRIVATE).edit().putBoolean("resume",on).apply();
     }
@@ -523,7 +489,7 @@ public class MainActivity extends Activity implements Phone.UI {
         }
         if(!foreground || phone.busy() || phone.mode==Phone.Mode.RECORDING || !unlocked()) return;
         boolean reconnectNow=!forget || sticky;
-        clearTap();
+        Bubble.closeFor(this);
         sheet.dismiss();pairing=null;
         direct.disconnect();
         if(!direct.route(destination)){ notice("线路未更改");return; }
@@ -650,7 +616,6 @@ public class MainActivity extends Activity implements Phone.UI {
         }
     }
     void settings() {
-        clearTap();
         if(!foreground || isFinishing() || (sheet!=null && sheet.isShowing())) return;
         if(phone.mode==Phone.Mode.RECORDING || phone.busy()) { notice("请先结束本次听写"); return; }
         if(phone.mode==Phone.Mode.PAD) phone.leavePad();
@@ -686,12 +651,13 @@ public class MainActivity extends Activity implements Phone.UI {
         });
         column.addView(sound);
         Switch floating=new Switch(this);
-        floating.setText("悬浮语音键");
+        floating.setText("悬浮听写");
         styleSwitch(floating);
         floating.setMinHeight(dp(62));
         floating.setChecked(Bubble.visible);
         floating.setOnCheckedChangeListener((button,enabled)->{sheet.dismiss();Bubble.toggle(this,enabled);});
         column.addView(floating);
+        column.addView(text("切到其他应用，点竖键开录，再点一次发送原文。通知可随时停止，锁屏或断开连接即关闭。",13,true));
         TextView detail=text(blurred?"壁纸模糊随系统调整":"已使用柔和底色，系统未开启窗口模糊",13,true);
         detail.setPadding(0,0,0,dp(6));
         column.addView(detail);

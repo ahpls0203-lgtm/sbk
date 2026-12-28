@@ -414,17 +414,17 @@ final class Home extends FrameLayout {
         boolean reduced=!ValueAnimator.areAnimatorsEnabled();
         boolean alert=attention() && elapsed<1050;
         float shift=alert && !reduced?d(Motion.offset(elapsed)):0;
-        if(alert) {
-            if(!reduced && elapsed<350) postInvalidateOnAnimation();
-            else postInvalidateDelayed(1050-elapsed);
+        boolean pearl=cue==Phone.Cue.VERIFIED && elapsed<940;
+        if(alert || pearl){
+            if(!reduced && (pearl || elapsed<350)) postInvalidateOnAnimation();
+            else postInvalidateDelayed((pearl?940:1050)-elapsed);
         }
         glass.status(c,left+d(39)+shift,head,phone.status);
         glass.more(c,getWidth()-right-d(39),head);
         if(idle()) {
             c.save();
             c.translate(shift,0);
-            glass.pill(c,x,y,r,micDown,alert);
-            if(alert) glass.receipt(c,x,y,r,cue);
+            glass.liquid(c,x,y,r,false,micDown,null,false,alert||pearl?cue:null,elapsed,reduced);
             c.restore();
         } else if(phone.mode==Phone.Mode.RECORDING){
             float phase=motion.frame(now,reduced);
@@ -432,7 +432,7 @@ final class Home extends FrameLayout {
                 waiting=!waiting;
                 voice.setStateDescription(waiting?"收音中，等待成稿":"收音中");
             }
-            float strength=reduced?.36f:.17f*motion.breathe(now)+.38f*motion.wave[6]+.41f*motion.energy;
+            float strength=reduced?.24f:.15f*motion.breathe(now)+.25f*motion.center+.29f*motion.energy;
             rim.draw(c,glass,getWidth(),getHeight(),corner,phase,strength,motion.energy);
             if(moved){
                 for(int sign:new int[]{-1,1}){
@@ -444,8 +444,7 @@ final class Home extends FrameLayout {
             } else if(waiting && !lookback){
                 label(c,phone.text.isEmpty()?"正在收音":"等待转写",waitX,waitY,14,Glass.alpha(glass.ink(),180));
             }
-            glass.pill(c,x,y,r,false,true);
-            glass.waveform(c,x,y,r,motion.wave);
+            glass.liquid(c,x,y,r,false,micDown,motion,false,null,0,reduced);
             if(!reduced) postInvalidateOnAnimation();
         } else if(phone.mode==Phone.Mode.PAD){
             float w=pad.getWidth(),h=pad.getHeight();
@@ -456,12 +455,12 @@ final class Home extends FrameLayout {
             glass.stroke(glass.dark?0x4affffff:0xd0ffffff,d(1));
             c.drawRoundRect(box,d(28),d(28),glass.paint);
             label(c,"触控板",pad.getLeft()+w/2,pad.getTop()+h/2,17,Glass.alpha(glass.ink(),100));
-            glass.pill(c,x,y,r,false,false);
+            glass.liquid(c,x,y,r,false,micDown,null,false,null,0,reduced);
         } else if(phone.editing()){
             editorTitle.setTranslationX(shift);
         } else if(phone.busy()){
             String status=phone.mode==Phone.Mode.POLISHING?"正在润色":phone.preparingImage()?"正在传输图片":phone.mode==Phone.Mode.SENDING?"等待 Mac 回执":"收齐尾句";
-            glass.pill(c,x,y,r,false,false);
+            glass.liquid(c,x,y,r,false,false,null,true,null,0,reduced);
             if(tail.getVisibility()!=VISIBLE) label(c,status,waitX,waitY,14,glass.ink());
         }
     }
