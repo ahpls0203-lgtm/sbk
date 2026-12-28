@@ -13,6 +13,7 @@ import android.widget.Toast;
 public final class Bubble extends Service {
     private static final String CHANNEL="voicepen-bubble";
     static volatile boolean visible;
+    static int tone;
     private static long tapTime=-10000;
     private static boolean appVisible;
     private static java.lang.ref.WeakReference<View> overlayView=new java.lang.ref.WeakReference<>(null);
@@ -72,9 +73,9 @@ public final class Bubble extends Service {
             bubble=new View(overlay){
                 @Override protected void onDraw(Canvas canvas){
                     float center=getWidth()/2f,r=glass.d(25);
-                    glass.fill(0xc8f1eae2);
-                    canvas.drawCircle(center,center,r,glass.paint);
-                    glass.glass(canvas,center,center,r);
+                    glass.dark=tone==2 || (tone==0 && (getResources().getConfiguration().uiMode &
+                            android.content.res.Configuration.UI_MODE_NIGHT_MASK)==android.content.res.Configuration.UI_MODE_NIGHT_YES);
+                    glass.lens(canvas,center,center,r);
                     glass.mic(canvas,center,center,r*1.25f);
                 }
             };

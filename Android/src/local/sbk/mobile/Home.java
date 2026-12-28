@@ -24,12 +24,13 @@ final class Home extends FrameLayout {
     private final int slop;
     private final Rim rim=new Rim();
     private Motion motion=new Motion();
-    private float x,y,r,head,corner,dragX,dragY,startX,startY,waitX,waitY;
+    private float x,y,r,voiceRadius,head,corner,dragX,dragY,startX,startY,waitX,waitY;
     private int top,bottom,left,right;
     private boolean moved,held,lookback,touching,erasing;
     private Phone.Mode previous;
     private Phone.End destination;
     private boolean waiting;
+    private boolean micDown;
     private long feedbackAt=-1000;
     private Phone.Cue cue;
     private static final int EDIT=0x7f0a0001, REFINE=0x7f0a0002, SEND_CLIP=0x7f0a0003;
@@ -44,7 +45,12 @@ final class Home extends FrameLayout {
             if(erasing && phone.pointer(Link.Action.BACKSPACE,0,0)) postDelayed(this,78);
         }
     };
-    private void enterPadMode(){ phone.pad(); }
+    private void lightMic(boolean down){
+        if(micDown==down) return;
+        micDown=down;
+        invalidate();
+    }
+    private void enterPadMode(){ lightMic(false); phone.pad(); }
     private void appSettings(){ app.settings(); }
     private boolean idle(){ return phone.mode==Phone.Mode.IDLE; }
     private void haptic(){ performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK); }
@@ -188,16 +194,18 @@ final class Home extends FrameLayout {
     void theme(boolean dark){
         glass.dark=dark;
         editor.setTextColor(glass.ink());
+        editor.setHighlightColor(dark?0x704fa9ff:0x56569eff);
+        if(editor.getTextCursorDrawable()!=null) editor.getTextCursorDrawable().setTint(glass.primary());
         editorTitle.setTextColor(glass.ink());
         transcript.setTextColor(glass.ink());
         for(TextView v:new TextView[]{tail,discard,confirm,erase,copy,paste}){
             boolean primary=v==confirm || v==tail;
             GradientDrawable bg=new GradientDrawable();
             bg.setCornerRadius(d(28));
-            bg.setColor(primary ? (dark?0xfff3f0ee:0xff282629):(dark?0x28ffffff:0x91ffffff));
+            bg.setColor(primary ? glass.primary():(dark?0xe3214066:0xe1f6fbff));
             bg.setStroke(Math.max(1,(int)d(1)),dark?0x35ffffff:0xbcffffff);
             v.setBackground(bg);
-            v.setTextColor(primary?(dark?0xff222024:0xffffffff):glass.ink());
+            v.setTextColor(primary?glass.onPrimary():glass.ink());
         }
         invalidate();
     }
@@ -284,7 +292,7 @@ final class Home extends FrameLayout {
         float w=getWidth()-left-right,h=Math.max(d(110),getHeight()-top-bottom);
         x=left+w/2;
         head=top+Math.max(d(24),Math.min(d(30),h*.115f));
-        r=Math.min(Math.min(w*.16f,h*.19f),d(72));
+        r=Math.min(Math.min(w*.173f,h*.19f),d(72));
         boolean compact=phone.mode==Phone.Mode.RECORDING || phone.mode==Phone.Mode.PAD || phone.busy();
         y=top+h*(compact?.86f:.8f);
         if(compact) r=Math.min(d(32),r);
@@ -299,17 +307,18 @@ final class Home extends FrameLayout {
         boolean shortScreen=h<d(370);
         if(shortScreen && compact) r=Math.min(r,d(26));
         float hit=Math.max(d(24),r);
+        voiceRadius=phone.mode==Phone.Mode.RECORDING ? Math.max(hit,Math.min(d(64),w*.20f)) : hit;
         y=Math.min(y,edge-hit-d(8));
         float end=y-hit-d(shortScreen?8:64);
-        float tailWidth=shortScreen?Math.min(d(126),w/2-hit-d(18)):d(126);
-        waitX=shortScreen?x+hit+d(9)+tailWidth/2:x;
+        float tailWidth=shortScreen?Math.min(d(126),w/2-voiceRadius-d(18)):d(126);
+        waitX=shortScreen?x+voiceRadius+d(9)+tailWidth/2:x;
         waitY=shortScreen?y:y-hit-d(32);
         String back=tailWidth<d(107)?"↓":"↓  回到最新";
         if(!back.contentEquals(tail.getText())) tail.setText(back);
         box(menu,getWidth()-right-d(39),head,d(56),d(48));
-        box(connection,left+d(35),head,d(48),d(48));
+        box(connection,left+d(39),head,d(48),d(48));
         box(editorTitle,x,head,w-d(140),d(40));
-        box(voice,x,y,2*hit,2*hit);
+        box(voice,x,y,2*voiceRadius,2*hit);
         box(scroll,x,(start+end)/2,w-2*side,end-start);
         if(scroll.getVisibility()==VISIBLE && !touching && !lookback) {
             scroll.scrollTo(0,Math.max(0,transcript.getHeight()-scroll.getHeight()));
@@ -355,6 +364,7 @@ final class Home extends FrameLayout {
         if(a==MotionEvent.ACTION_DOWN){
             removeCallbacks(openMenu); lastMenu=-1000;
             startX=e.getRawX(); startY=e.getRawY(); moved=held=false;
+            lightMic(idle());
             if(idle()) postDelayed(enterPad,ViewConfiguration.getLongPressTimeout());
             return true;
         }
@@ -364,6 +374,7 @@ final class Home extends FrameLayout {
         if(held) return true;
         float dx=e.getRawX()-startX,dy=e.getRawY()-startY;
         if(Math.hypot(dx,dy)>slop){ moved=true; removeCallbacks(enterPad); }
+        if(moved || a==MotionEvent.ACTION_UP) lightMic(false);
         if(phone.mode==Phone.Mode.RECORDING && moved && !held){
             dragX=Math.max(-d(106),Math.min(d(106),dx)); dragY=Math.max(-d(105),Math.min(d(18),dy));
             Phone.End next=dy<-d(47) && Math.abs(dx)>d(36)?(dx<0?Phone.End.EDIT:Phone.End.POLISH):null;
@@ -380,6 +391,7 @@ final class Home extends FrameLayout {
         return true;
     }
     void resetTouch(){
+        lightMic(false);
         removeCallbacks(openMenu);removeCallbacks(repeatErase);removeCallbacks(enterPad);
         lastMenu=-1000;erasing=moved=false;held=true;
         dragX=dragY=0; destination=null;
@@ -395,6 +407,11 @@ final class Home extends FrameLayout {
     @Override protected void onDraw(Canvas c){
         super.onDraw(c);
         glass.mist(c,getWidth(),getHeight(),blur);
+        if(glass.dark){
+            if(phone.editing()) glass.protectText(c,getWidth(),getHeight(),editor.getBottom());
+            else if(scroll.getVisibility()==VISIBLE && !rendered.isEmpty())
+                glass.protectText(c,getWidth(),getHeight(),scroll.getBottom());
+        } else if(phone.editing()) c.drawColor(0x65f4f8ff);
         long now=SystemClock.uptimeMillis(),elapsed=now-feedbackAt;
         boolean reduced=!ValueAnimator.areAnimatorsEnabled();
         boolean alert=attention() && elapsed<1050;
@@ -403,12 +420,13 @@ final class Home extends FrameLayout {
             if(!reduced && elapsed<350) postInvalidateOnAnimation();
             else postInvalidateDelayed(1050-elapsed);
         }
-        glass.status(c,left+d(35)+shift,head,phone.status);
+        glass.status(c,left+d(39)+shift,head,phone.status);
         glass.more(c,getWidth()-right-d(39),head);
         if(idle()) {
-            glass.glass(c,x+shift,y,r);
-            if(alert) glass.receipt(c,x+shift,y,r,cue);
-            else glass.mic(c,x,y,r);
+            if(alert){
+                glass.lens(c,x+shift,y,r);
+                glass.receipt(c,x+shift,y,r,cue);
+            } else glass.microphone(c,x,y,r,micDown);
         } else if(phone.mode==Phone.Mode.RECORDING){
             float phase=motion.frame(now,reduced);
             if(waiting!=motion.waiting(now)){
@@ -428,16 +446,7 @@ final class Home extends FrameLayout {
                 label(c,phone.text.isEmpty()?"正在收音":"等待转写",waitX,waitY,14,Glass.alpha(glass.ink(),180));
             }
             float cx=x+dragX*.46f,cy=y+dragY*.46f;
-            glass.fill(glass.dark?0x19ffffff:0x50ffffff);
-            c.drawCircle(cx,cy,r,glass.paint);
-            glass.stroke(glass.dark?0x3affffff:0x87ffffff,d(1));
-            c.drawCircle(cx,cy,r,glass.paint);
-            glass.stroke(Glass.alpha(glass.ink(),164),d(2.4f));
-            for(int i=0;i<motion.wave.length;i++){
-                float px=cx+(i-6)*d(3.2f);
-                float half=d(1.8f+motion.wave[i]*(13-Math.abs(i-6)*1.5f));
-                c.drawLine(px,cy-half,px,cy+half,glass.paint);
-            }
+            glass.waveform(c,cx,cy,voiceRadius,r,motion.wave);
             if(!reduced) postInvalidateOnAnimation();
         } else if(phone.mode==Phone.Mode.PAD){
             float w=pad.getWidth(),h=pad.getHeight();
@@ -448,7 +457,7 @@ final class Home extends FrameLayout {
             glass.stroke(glass.dark?0x4affffff:0xd0ffffff,d(1));
             c.drawRoundRect(box,d(28),d(28),glass.paint);
             label(c,"触控板",pad.getLeft()+w/2,pad.getTop()+h/2,17,Glass.alpha(glass.ink(),100));
-            glass.glass(c,x,y,r);glass.mic(c,x,y,r);
+            glass.lens(c,x,y,r);glass.mic(c,x,y,r);
         } else if(phone.editing()){
             editorTitle.setTranslationX(shift);
         } else if(phone.busy()){

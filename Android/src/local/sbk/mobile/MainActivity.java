@@ -5,6 +5,8 @@ import android.app.*;
 import android.content.*;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.content.res.ColorStateList;
+import android.graphics.drawable.RippleDrawable;
 import android.os.*;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -260,6 +262,7 @@ public class MainActivity extends Activity implements Phone.UI {
         int bars=WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
         WindowInsetsController controller=getWindow().getInsetsController();
         if(controller!=null) controller.setSystemBarsAppearance(dark()?0:bars,bars);
+        Bubble.tone=getPreferences(MODE_PRIVATE).getInt("tone",0);
         home.theme(dark());
         updateGlass(getWindowManager().isCrossWindowBlurEnabled());
     }
@@ -421,18 +424,35 @@ public class MainActivity extends Activity implements Phone.UI {
         TextView label=new TextView(this);
         label.setText(title);
         label.setTextSize(size);
-        label.setTextColor(subtle?(dark()?0xffbdbcb9:0xff656363):home.glass.ink());
+        label.setTextColor(subtle?home.glass.subtle():home.glass.ink());
         label.setLineSpacing(dp(2),1);
         return label;
     }
-    private int neutral(){return dark()?0xff393839:0xffeae9e7;}
+    private int neutral(){return dark()?0xff1c3859:0xffe1edff;}
+    private void styleSwitch(Switch control){
+        int[][] states={{android.R.attr.state_checked},{}};
+        control.setMinHeight(dp(48));
+        control.setTextColor(home.glass.ink());
+        control.setTextSize(16);
+        // 原生轨道在部分主题中自带透明度。只换轨道材质，保留 Switch 的动作和按压反馈。
+        GradientDrawable track=surface(neutral(),12);
+        track.setSize(dp(46),dp(22));
+        track.setColor(new ColorStateList(states,dark()?
+                new int[]{0xff66d8ff,0xff6984a4}:new int[]{0xff1063ba,0xff647c9b}));
+        control.setTrackTintList(null);
+        control.setTrackDrawable(track);
+        control.setSwitchMinWidth(dp(46));
+        control.setThumbTintList(new ColorStateList(states,dark()?
+                new int[]{0xff062947,0xfff7fbff}:new int[]{0xffffffff,0xfff7fbff}));
+    }
     private TextView action(String label,boolean main,Runnable handler){
         TextView button=text(label,15,false);
         button.setGravity(Gravity.CENTER);
-        button.setMinHeight(dp(46));
+        button.setMinHeight(dp(48));
         button.setPadding(dp(6),dp(4),dp(6),dp(4));
-        button.setBackground(surface(main?home.glass.ink():neutral(),24));
-        if(main) button.setTextColor(dark()?0xff232323:0xffffffff);
+        int base=main?home.glass.primary():neutral();
+        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x357bbfff),surface(base,24),null));
+        if(main) button.setTextColor(home.glass.onPrimary());
         button.setOnClickListener(v->handler.run());
         button.setFocusable(true);
         return button;
@@ -460,7 +480,7 @@ public class MainActivity extends Activity implements Phone.UI {
                 android.R.style.Theme_Material_Light_Dialog_Alert).setView(scroll).create();
         Window window=sheet.getWindow();
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        window.setBackgroundDrawable(surface(dark()?0xff212122:0xfffaf9f7,26));
+        window.setBackgroundDrawable(surface(dark()?0xff0c2038:0xfff4f8ff,26));
         window.setDimAmount(.24f);
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         sheet.show();
@@ -473,7 +493,8 @@ public class MainActivity extends Activity implements Phone.UI {
         column.addView(text("可粘贴 Mac 显示的配对码。",14,true));
         EditText input=new EditText(this);
         input.setHint("sbk1:…");
-        input.setHintTextColor(dark()?0xffbbbbbb:0xff686868);
+        input.setHintTextColor(home.glass.subtle());
+        input.setBackgroundTintList(ColorStateList.valueOf(home.glass.primary()));
         input.setSingleLine(true);
         input.setTextColor(home.glass.ink());
         input.setSaveEnabled(false);
@@ -525,7 +546,8 @@ public class MainActivity extends Activity implements Phone.UI {
         input.setHint(number?name:"域名或 IPv4");
         input.setTextSize(16);
         input.setTextColor(home.glass.ink());
-        input.setHintTextColor(dark()?0xffbdbcb9:0xff656363);
+        input.setHintTextColor(home.glass.subtle());
+        input.setBackgroundTintList(ColorStateList.valueOf(home.glass.primary()));
         input.setSingleLine(true);
         input.setSaveEnabled(false);
         input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
@@ -655,8 +677,7 @@ public class MainActivity extends Activity implements Phone.UI {
         row(column,options);
         Switch sound=new Switch(this);
         sound.setText("提示音");
-        sound.setMinHeight(dp(48));
-        sound.setTextColor(home.glass.ink());
+        styleSwitch(sound);
         sound.setChecked(soundEnabled);
         sound.setOnCheckedChangeListener((button,on)->{
             getPreferences(MODE_PRIVATE).edit().putBoolean("sounds",on).apply();
@@ -666,8 +687,7 @@ public class MainActivity extends Activity implements Phone.UI {
         column.addView(sound);
         Switch floating=new Switch(this);
         floating.setText("悬浮语音键");
-        floating.setTextColor(home.glass.ink());
-        floating.setTextSize(16);
+        styleSwitch(floating);
         floating.setMinHeight(dp(62));
         floating.setChecked(Bubble.visible);
         floating.setOnCheckedChangeListener((button,enabled)->{sheet.dismiss();Bubble.toggle(this,enabled);});
