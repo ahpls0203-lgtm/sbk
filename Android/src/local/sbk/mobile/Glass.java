@@ -231,15 +231,15 @@ final class Glass {
         Bitmap strip=Bitmap.createBitmap(2,32,Bitmap.Config.ARGB_8888);
         Paint tint=new Paint();
         tint.setShader(new LinearGradient(0,0,0,32,
-                new int[]{0x2067bedb,0x9764bcdc,0x6981deef,0x2ab4f9f3,0x00a9fff0},
+                new int[]{0x206ebcd7,0x976cbad8,0x6989dceb,0x2abaf7f2,0x00affcef},
                 new float[]{0,.24f,.48f,.73f,1},CLAMP));
         new Canvas(strip).drawRect(0,0,2,32,tint);
         return strip;
     }
     private final Path sea=new Path(),lee=new Path(),curl=new Path(),water=new Path();
     private final Shader nearWater=new LinearGradient(-54,0,54,0,
-            new int[]{0xff67c3e3,0xff77d4e6,0xff91b2f5},null,CLAMP);
-    private final Shader distantWater=new LinearGradient(-54,0,54,0,0xff98c4f8,0xffd6b1f8,CLAMP);
+            new int[]{0xff6fc1de,0xff7fd2e2,0xff94b2ee},null,CLAMP);
+    private final Shader distantWater=new LinearGradient(-54,0,54,0,0xff9cc4f2,0xffd4b4f2,CLAMP);
     private final Shader lip=new LinearGradient(-54,0,54,0,
             new int[]{0x1affffff,0xe8f4ffff,0xa3fff0cf,0xfaffead0,0x26ffffff},
             new float[]{0,.21f,.49f,.76f,1},CLAMP);
@@ -259,7 +259,7 @@ final class Glass {
         c.scale(vertical?.5f:1,vertical?2:1);
         float p=reduced?.37f:motion.center, aft=reduced?.37f:motion.echo,tip=reduced?.37f:motion.tip;
         float level=.76f+.24f*(.38f*p+.36f*aft+.26f*tip),thin=vertical?.53f:1;
-        float light=level*.62f;
+        float light=level*.45f;
         float tilt=18*(p-aft)+9*(aft-tip);
         float end=vertical?54+11*p:54+2.55f*tip+1.08f*p;
         sea.rewind();lee.rewind();curl.rewind();

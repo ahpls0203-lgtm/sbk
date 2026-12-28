@@ -102,8 +102,8 @@ private final class Rim: NSView {
         }
         return CGGradient(colorsSpace:CGColorSpaceCreateDeviceRGB(),colors:colors as CFArray,locations:nil)
     }
-    private static let front=gradient([0x67c3e3ff,0x77d4e6ff,0x91b2f5ff])
-    private static let back=gradient([0x98c4f8ff,0xd6b1f8ff])
+    private static let front=gradient([0x6fc1deff,0x7fd2e2ff,0x94b2eeff])
+    private static let back=gradient([0x9cc4f2ff,0xd4b4f2ff])
     private static let lip=gradient([0xffffff1a,0xf4ffffe8,0xfff0cfa3,0xffeadafa,0xffffff26])
     private static let beam=gradient([0xb7feff00,0xb7feff59,0xfffff5e6,0xaafffa49,0xc7fbff00])
     private static let axis = (0...80).map { -cos(Double($0)*Double.pi/80) }
@@ -113,7 +113,7 @@ private final class Rim: NSView {
         let lag = Flow.Pressure(center:0.32*signal.center+0.68*signal.echo,
                                 echo:0.38*signal.echo+0.62*signal.tip,tip:signal.tip)
         let level = 0.76+0.24*(0.38*signal.center+0.36*signal.echo+0.26*signal.tip)
-        let gain = level*0.62
+        let gain = level*0.45
         let tilt = 18*(signal.center-signal.echo)+9*(signal.echo-signal.tip)
         let sea=CGMutablePath(), lee=CGMutablePath(), curl=CGMutablePath()
         let p=Capsule.pill
@@ -167,10 +167,10 @@ private final class Rim: NSView {
         ctx.setLineJoin(.round)
         ctx.setLineCap(.round)
         ctx.translateBy(x:0,y:3.1+0.4*signal.echo)
-        ctx.setShadow(offset:.zero,blur:3.1,color:NSColor(srgbRed:0.36,green:0.83,blue:0.93,alpha:0.47*gain).cgColor)
+        ctx.setShadow(offset:.zero,blur:3.1,color:NSColor(srgbRed:0.40,green:0.82,blue:0.91,alpha:0.47*gain).cgColor)
         ctx.addPath(sea)
         ctx.setLineWidth(3.8)
-        ctx.setStrokeColor(NSColor(srgbRed:0.39,green:0.74,blue:0.86,alpha:0.23*gain).cgColor)
+        ctx.setStrokeColor(NSColor(srgbRed:0.42,green:0.73,blue:0.84,alpha:0.23*gain).cgColor)
         ctx.strokePath()
         ctx.restoreGState()
         strand(curl,Self.beam,4.6,0.11*gain,-tilt)
