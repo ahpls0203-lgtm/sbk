@@ -315,8 +315,12 @@ private final class Spectrum: NSView {
             return
         }
         let dark = effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua
-        var colors = [SIMD4<UInt8>]()
+        var colors = [SIMD4<UInt8>](), trail = [SIMD4<UInt8>]()
         colors.reserveCapacity(Self.samples)
+        trail.reserveCapacity(Self.samples)
+        let white = SIMD4<Float>(repeating:1)
+        let base = Float((0.19+0.35*energy)*0.77)
+        let saturation = Float(min(1,energy*1.3)) * (dark ? 0.75 : 0.94)
         for sample in 0..<Self.samples {
             let u = Double(sample)/Double(Self.samples)
             let light = Glint.sample(u,phase:phase)
@@ -326,14 +330,24 @@ private final class Spectrum: NSView {
             let hue = Float((index+blend*blend*(3-2*blend))/7)
             func channel(_ offset:Float) -> Float { min(1,max(0,abs((hue*6+offset).truncatingRemainder(dividingBy:6)-3)-1)) }
             let pigment = SIMD4<Float>(channel(0),channel(4),channel(2),1)
-            let head = Float(light.core * energy)
-            let saturation = Float(min(1,energy*1.3)) * (dark ? 0.75 : 0.94) * (1-head)
-            let value:Float = dark ? 1 : 0.84+head*0.16
-            var line = (SIMD4<Float>(repeating:1) - (SIMD4<Float>(repeating:1)-pigment)*saturation)*value
+            // 底线保持七色。白芯下垫同色窄光，前缘短、后方逐色渐隐，浅底也能辨认移动方向。
+            let tail = Float(light.tail*energy)
+            let head = Float(light.core*light.core*min(1,energy*1.24))
+            let tint = white - (white-pigment)*saturation
+            var line = tint * (dark ? 1 : 0.84)
+            let pearl = dark ? SIMD4<Float>(0.91,0.96,1,1) : white
+            line += (pearl-line)*head
             line.w = 1
-            let fade = Float(0.19+0.35*energy+0.13*light.tail)
+            let fade = base + tail * (dark ? 0.24 : 0.31) + head * (dark ? 0.10 : 0.22)
             colors.append(SIMD4<UInt8>(line*fade*255))
+            var wake = tint * (dark ? 1 : 0.77)
+            wake.w = 1
+            trail.append(SIMD4<UInt8>(wake*tail*255))
         }
+        stroke(trail,along:edge,in:ctx,bands:[(5.1,0.13),(2.8,dark ? 0.39 : 0.59)])
+        stroke(colors,along:edge,in:ctx,bands:[(3.9,0.22),(1.05,1)])
+    }
+    private func stroke(_ colors:[SIMD4<UInt8>],along edge:CGPath,in ctx:CGContext,bands:[(CGFloat,CGFloat)]) {
         for point in Self.perimeter { pixels[point.offset] = colors[point.sample] }
         let data = pixels.withUnsafeBytes { Data($0) }
         guard let source = CGDataProvider(data:data as CFData),
@@ -341,7 +355,7 @@ private final class Spectrum: NSView {
                 bytesPerRow:Self.width*4,space:Self.space,
                 bitmapInfo:CGBitmapInfo(rawValue:CGImageAlphaInfo.premultipliedLast.rawValue),
                 provider:source,decode:nil,shouldInterpolate:true,intent:.defaultIntent) else { return }
-        for (width,opacity) in [(3.9,0.22),(1.05,1.0)] {
+        for (width,opacity) in bands {
             ctx.saveGState()
             ctx.addPath(edge)
             ctx.setLineWidth(width)
