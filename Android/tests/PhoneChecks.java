@@ -43,6 +43,12 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
     boolean granted=true,muted;
     @Override public boolean speechAllowed(){return granted;}
     @Override public boolean silenced(){return muted;}
+    private void recover(String expected){
+        check(phone.mode==Phone.Mode.IDLE && phone.recovery.equals(expected) && phone.text.isEmpty(),
+                "故障保稿回待机，不弹编辑");
+        phone.recover();
+        check(phone.editing() && phone.text.equals(expected),"主动恢复同稿");
+    }
     void floating(){
         phone.attach();
         status(Status.READY);
@@ -68,6 +74,7 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
         phone.sideTap();stream.level(.5f);phone.sideTap();
         granted=false;
         phone.transcript(phone.pending,1,"撤权",true);phone.sideTap();
+        recover("撤权");
         check(!active && deliveries==1 && starts==4 && phone.editing(),"撤权留稿不提交");
         phone.cancel();
         granted=true;
@@ -95,6 +102,7 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
             String ticket=phone.pending;
             phone.delivered(ticket,Result.VERIFIED,detail);
             phone.delivered(ticket,Result.VERIFIED);
+            recover("短句");
             check(phone.editing() && phone.review==Phone.Review.CHECK &&
                   feedback.get(feedback.size()-1)==Phone.Cue.CHECK,"矛盾成功回执不响成功音，保稿待核对");
             phone.cancel();
@@ -108,6 +116,38 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
         phone.close();
     }
 
+    void remoteDrafts(){
+        phone.attach();remote=true;status(Status.READY);
+        phone.record();phone.end(Phone.End.EDIT);phone.transcript(phone.pending,1,"原句",true);
+        phone.edit("旧稿");status(Status.OFFLINE);status(Status.READY);phone.confirm();
+        check(phone.needsLocal() && phone.text.equals("旧稿") && phone.pending==null && deliveries==0,
+                "编辑重连不借旧连接发送");
+        phone.cancel();
+        phone.record();phone.end(Phone.End.EDIT);phone.transcript(phone.pending,1,"同线甲稿",true);phone.cancel();
+        phone.record();phone.end(Phone.End.EDIT);phone.transcript(phone.pending,1,"另一句",true);
+        phone.cancel();phone.recover(1);phone.confirm();
+        check(phone.text.equals("同线甲稿") && phone.needsLocal() && deliveries==0,"同一会合连接上甲稿不能借乙稿投递");
+        phone.cancel();phone.recover(2);phone.edit("继续编辑");phone.confirm();
+        check(phone.needsLocal() && deliveries==0 && phone.pending==null,"旧稿不借新一轮远程原稿");
+        status(Status.UNPAIRED);status(Status.CONNECTING);status(Status.READY);phone.confirm();
+        check(phone.needsLocal() && phone.text.equals("继续编辑") && deliveries==0,"换设备不沿用资格");
+        status(Status.OFFLINE);remote=false;status(Status.READY);
+        check(!phone.needsLocal() && deliveries==0,"同网不补发");
+        status(Status.OFFLINE);remote=true;status(Status.READY);phone.confirm();
+        check(deliveries==0 && phone.needsLocal(),"在编辑态切回跨网仍不可发");
+        phone.cancel();status(Status.OFFLINE);remote=false;status(Status.READY);
+        phone.recover();phone.confirm();
+        check(deliveries==1 && via==Source.EDITED && body.equals("继续编辑"),"同网主动恢复并确认可送");
+        phone.delivered(phone.pending,Result.VERIFIED);
+        status(Status.OFFLINE);remote=true;status(Status.READY);
+        phone.record();phone.end(Phone.End.EDIT);phone.transcript(phone.pending,1,"编辑",true);
+        phone.confirm();check(deliveries==2 && via==Source.EDITED,"跨网本轮编辑可送");
+        phone.delivered(phone.pending,Result.VERIFIED);
+        phone.record();phone.end(Phone.End.POLISH);phone.transcript(phone.pending,1,"预览",true);
+        phone.refined(phone.pending,"预览。");phone.confirm();
+        check(deliveries==3 && via==Source.REFINED && body.equals("预览。"),"跨网本轮润色可送");
+        phone.close();
+    }
     void run(){
         phone.attach();
         phone.record(); phone.clipboard("不可送");
@@ -119,7 +159,11 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
         check(feedback.equals(Collections.singletonList(Phone.Cue.LOCAL)),"本机首块只响一次");
         String first=phone.pending;
         phone.transcript(first,1,"原稿",false);
+        check(phone.pointer(Action.MOVE,1,1) && phone.pointer(Action.DOWN,0,0) &&
+              !phone.pointer(Action.PASTE,0,0),"听写中只允许指针");
         phone.end(Phone.End.ORIGINAL);
+        check(actions.get(actions.size()-1)==Action.RELEASE_ALL &&
+              !phone.pointer(Action.LEFT_CLICK,0,0),"停录松开，收尾锁定");
         check(!active && deliveries==0,"等待尾句");
         phone.transcript(first,2,"原稿结尾",true);
         phone.transcript(first,3,"迟到",true);
@@ -129,6 +173,7 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
         check(phone.mode==Phone.Mode.SENDING,"错号回执");
         phone.delivered(phone.pending,Result.UNKNOWN);
         check(!notice.contains("已复制") && feedback.get(1)==Phone.Cue.CHECK,"旧版未知回执不宣称已复制");
+        recover("原稿结尾");
         check(phone.editing() && phone.text.equals("原稿结尾") && deliveries==1,"未知不重发");
         check(phone.review==Phone.Review.CHECK,"未知稿件保留核对提示");
         phone.cancel();phone.recover();
@@ -139,6 +184,7 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
         phone.end(Phone.End.EDIT);
         phone.transcript(second,2,"原文",true);
         check(phone.review==Phone.Review.NONE,"新稿清除核对提示");
+        check(!phone.pointer(Action.LEFT_CLICK,0,0),"编辑禁触控");
         phone.edit("人工编辑");
         phone.transcript(second,3,"迟到",true);
         check(phone.text.equals("人工编辑") && deliveries==1,"编辑不被迟到结果覆盖");
@@ -160,12 +206,15 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
         phone.delivered(phone.pending,Result.VERIFIED);
         phone.record();phone.end(Phone.End.POLISH);phone.transcript(phone.pending,2,"这次原文",true);
         phone.failed(phone.pending);
+        check(phone.draftCount()==2 && phone.draftReview(1)==Phone.Review.CHECK,"成功与仅复制不能清掉旧待核稿");
+        recover("这次原文");
         check(phone.editing() && phone.text.equals("这次原文") && deliveries==4,"润色失败保稿");
         phone.cancel();phone.record();
         phone.transcript(phone.pending,1,"中断前",false);
         status(Status.OFFLINE);status(Status.READY);
+        recover("中断前");
         check(!active && phone.text.equals("中断前") && deliveries==4,"断线释放保稿重连不重投");
-        phone.cancel();phone.pad();
+        phone.cancel();
         phone.pointer(Action.DOWN,0,0);phone.pointer(Action.MOVE,10,2);
         status(Status.OFFLINE);
         check(actions.get(actions.size()-1)==Action.RELEASE_ALL && phone.mode==Phone.Mode.IDLE,"触控板断线释放");
@@ -174,7 +223,7 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
         check(phone.beginImage()==null,"失焦拒绝单图");
         visible=true;
         remote=true;
-        phone.pad();phone.clipboard("远程不提交");
+        check(!phone.pointer(Action.MOVE,1,1),"远程禁触控");phone.clipboard("远程不提交");
         check(phone.mode==Phone.Mode.IDLE && phone.beginImage()==null && deliveries==4,"跨网只开放听写");
         remote=false;
         String photo=phone.beginImage();
@@ -206,6 +255,7 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
             String ticket=phone.pending;
             phone.delivered(ticket,Result.UNKNOWN,mark);
             phone.delivered(ticket,Result.VERIFIED);
+            recover("新稿");
             check(phone.review.uncertain && (phone.review==Phone.Review.BACKUP)==mark.equals("MAC_CLIPBOARD"),
                     "未确认的同稿持续提示，只有确实留板才标已复制");
             check(phone.editing() && deliveries==++sent && notice.contains("⌘V")==mark.equals("MAC_CLIPBOARD")
@@ -215,14 +265,22 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
         }
         phone.record();phone.end(Phone.End.ORIGINAL);phone.transcript(phone.pending,1,"确认阶段断线",true);
         status(Status.OFFLINE);status(Status.READY);
+        recover("确认阶段断线");
         check(phone.review==Phone.Review.CHECK && phone.editing() && deliveries==sent+1,"发送中断，重连保留核对提示");
         phone.edit("手动调整");
         check(phone.review.uncertain && deliveries==sent+1,"同稿编辑不清提示也不自动发送");
         phone.confirm();phone.delivered(phone.pending,Result.REFUSED,"MAC_DRAFT");
+        recover("手动调整");
         check(phone.review==Phone.Review.REFUSED && deliveries==sent+2,"手动确认后拒写与未核对分开");
-        phone.edit("");phone.cancel();phone.recover();
+        int others=phone.draftCount();
+        phone.edit("");phone.cancel();
+        check(phone.draftCount()==others && phone.recovery.equals("新稿"),"仅清当前稿");
+        phone.recover(others-1);
+        check(phone.text.equals("原稿结尾") && phone.review.uncertain,"后续投递成功不覆盖旧待核稿");
+        phone.edit("");phone.cancel();
         check(phone.mode==Phone.Mode.IDLE && phone.review==Phone.Review.NONE,"清稿不恢复旧警示");
         phone.record();phone.transcript(phone.pending,1,"未发",false);phone.failed(phone.pending);
+        recover("未发");
         check(phone.review==Phone.Review.UNSENT && deliveries==sent+2,"未发送稿单独标注");
         check(Collections.frequency(feedback,Phone.Cue.VERIFIED)==2,"只有明确核验的编辑稿和剪贴文字响成功音");
         phone.close();
@@ -267,5 +325,5 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
               Motion.offset(105)<-5 && Motion.offset(350)==0,"减动静止与短震归位");
         System.out.println("PASS 未配对保护、终稿与回执、迟到事件、手工编辑、润色预览、剪贴直送、断线与后台释放、声波流光");
     }
-    public static void main(String[] args){ new PhoneChecks().floating(); new PhoneChecks().receiptCues(); new PhoneChecks().run(); }
+    public static void main(String[] args){ new PhoneChecks().floating(); new PhoneChecks().receiptCues(); new PhoneChecks().remoteDrafts(); new PhoneChecks().run(); }
 }

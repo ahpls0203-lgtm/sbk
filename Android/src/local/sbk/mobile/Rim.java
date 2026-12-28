@@ -32,7 +32,7 @@ final class Rim {
         paint.setStyle(Paint.Style.STROKE);
         for(int i=5;i>0;i--){
             paint.setStrokeWidth(glass.d(i==1 ? 1.9f:i*3f));
-            paint.setAlpha((int)(strength*(i==1 ? 224:73*Math.exp(-.60f*(i-2)))));
+            paint.setAlpha(Math.min(255,(int)(1.25f*strength*(i==1 ? 224:73*Math.exp(-.60f*(i-2))))));
             canvas.drawRoundRect(rect,radius,radius,paint);
         }
         if(energy<=0) return;
@@ -47,7 +47,7 @@ final class Rim {
             measure.getSegment(Math.max(0,start),end,stroke,true);
             paint.setStrokeWidth(glass.d(i==1?1.75f:i*2.65f));
             paint.setColor(i==1?Color.WHITE:i<=3?0xff32bfff:0xff7860ff);
-            paint.setAlpha((int)(energy*(i==1?255:340/(i*i))));
+            paint.setAlpha(Math.min(255,(int)(1.25f*energy*(i==1?255:340/(i*i)))));
             canvas.drawPath(stroke,paint);
         }
     }

@@ -69,6 +69,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
                 self.storeFaults(FaultStamp.adding(issue,to:self.faults))
             }
             session.allowed = { [weak self] in self?.interactive == true }
+            // 手机提示音只由已验证连接的反馈驱动，两路共享播放器，仍互斥。
+            phone.sound = { [weak self] cue in
+                guard let self, self.interactive, !self.session.running else { return }
+                self.sounds.play(self.session.options.soundsOn ? cue : nil)
+            }
             session.sound = { [weak self] cue in
                 guard let self else { return }
                 guard cue != nil, self.interactive, !self.phone.active else { self.sounds.stop(); return }

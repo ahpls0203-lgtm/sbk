@@ -27,7 +27,11 @@ final class Motion {
     float phase(){ return phase; }
     private final float[] history=new float[20];
     private static float power(float value){
-        return (float)Math.pow(Math.max(0,value-.016f),.74);
+        float strength=(float)Math.pow(Math.max(0,value-.016f),.74);
+        // 轻音让开，常用音量区间平滑拉开音节反差，重音沿用原峰值。
+        float t=Math.max(0,Math.min(1,(strength-.12f)/.58f));
+        float gain=-.20f+.52f*t*t*(3-2*t);
+        return strength+gain*strength*(1-strength);
     }
     void audio(float value,long now) {
         if(!Float.isFinite(value)) return;
@@ -59,7 +63,7 @@ final class Motion {
         long dt=Math.min(70,Math.max(0,now-last));
         last=now;
         float target=now-audioAt<=55?input:0, before=level;
-        level+=(target-level)*(1-(float)Math.exp(-dt/(target>level?35f:130f)));
+        level+=(target-level)*(1-(float)Math.exp(-dt/(target>level?35f:98f)));
         // 以短窗历史采样肩部与端部。停帧后清掉过期历史，不在恢复时播放积压反馈。
         if(now-sampled>200){ sampled=now-dt; java.util.Arrays.fill(history,0); }
         while(now-sampled>=8){

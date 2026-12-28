@@ -1,10 +1,11 @@
 package local.sbk.mobile;
 
+import java.util.ArrayList;
 import java.util.UUID;
 
 // 仅在主线程推进。一次听写使用一个会话号，每次投递另有独立回执号。
 final class Phone implements Link.Events {
-    enum Mode { IDLE, RECORDING, DRAINING, POLISHING, EDITING, PREVIEW, SENDING, PAD }
+    enum Mode { IDLE, RECORDING, DRAINING, POLISHING, EDITING, PREVIEW, SENDING }
     enum End { ORIGINAL, EDIT, POLISH }
     enum Cue { START, LOCAL, VERIFIED, COPIED, CHECK, FAILED, NETWORK, CANCEL }
     enum Review {
@@ -19,6 +20,7 @@ final class Phone implements Link.Events {
         void level(float value);
         void notice(String text);
         default void feedback(Cue cue){}
+        default void stopGesture(){}
         void requirePairing();
         default boolean imageAllowed(){ return false; }
         default boolean speechAllowed(){ return true; }
@@ -27,6 +29,10 @@ final class Phone implements Link.Events {
     private final Capture capture;
     private UI ui;
     private boolean heard;
+    private String editorTicket;
+    // 只有当前连接返回的本轮终稿可跨网确认。草稿只保留文字和核对状态，不带投递资格。
+    private boolean remoteDraft;
+    boolean needsLocal(){return editing() && link.voiceOnly() && !remoteDraft;}
     void present(UI surface){ ui=surface; ui.update(); }
     boolean receiving(){return mode==Mode.RECORDING && heard;}
     // 悬浮键只接受明确的开录和原文结束。未收到首帧或仍在收尾时，可取消，不能补发。
@@ -42,7 +48,15 @@ final class Phone implements Link.Events {
     Mode mode=Mode.IDLE;
     String text="", original="", recovery="";
     Review review=Review.NONE;
-    private Review savedReview=Review.NONE;
+    // 在内存中按稿保留。只有主动取出的那一稿进入编辑，下一句的成功回执不能清掉旧稿。
+    private static final class Draft {
+        final String text;
+        final Review review;
+        Draft(String text,Review review){ this.text=text; this.review=review; }
+    }
+    private final ArrayList<Draft> drafts=new ArrayList<>();
+    int draftCount(){ return drafts.size(); }
+    Review draftReview(int index){ return drafts.get(index).review; }
     String pending;
     private long sequence=-1;
     private End ending;
@@ -63,7 +77,18 @@ final class Phone implements Link.Events {
         return false;
     }
     private boolean accepts(String id) { return !closed && pending!=null && pending.equals(id); }
-    private void change(Mode next) { mode=next; ui.update(); }
+    private void change(Mode next) {
+        releasePointer();
+        mode=next;
+        if(next==Mode.IDLE) remoteDraft=false;
+        if(editing()) lockEditor();
+        ui.update();
+    }
+    private void lockEditor(){
+        if(editorTicket!=null || !ready() || link.voiceOnly()) return;
+        String id=id();
+        if(link.beginEditing(id)) editorTicket=id;
+    }
     private static String id() { return UUID.randomUUID().toString(); }
     private static boolean empty(String value) { return value==null || value.trim().isEmpty(); }
 
@@ -107,6 +132,7 @@ final class Phone implements Link.Events {
         if(!empty(value)) text=value;
         if(mode!=Mode.DRAINING || empty(value) || !ready() || !ui.speechAllowed()) { failed(id); return; }
         original=text;
+        remoteDraft=link.voiceOnly();
         pending=null;
         if(ending==End.EDIT) change(Mode.EDITING);
         else if(ending==End.POLISH) {
@@ -130,7 +156,9 @@ final class Phone implements Link.Events {
         change(Mode.EDITING);
     }
     void confirm() {
-        if(!editing() || !available()) return;
+        if(!editing()) return;
+        if(needsLocal()){ui.notice("回同网后发送");return;}
+        if(!available()) return;
         if(empty(text)) { ui.notice("内容为空，未发送"); return; }
         transmit(mode==Mode.PREVIEW?Link.Source.REFINED:Link.Source.EDITED,text);
     }
@@ -172,11 +200,12 @@ final class Phone implements Link.Events {
         sending=source;
         change(Mode.SENDING);
         if(!ready() || !link.send(job,source,value)){
+            finishEditing();
             if(!accepts(job)) return;
             if(source!=Link.Source.CLIPBOARD && !review.uncertain) review=Review.UNSENT;
             interrupt(source==Link.Source.CLIPBOARD?"未发送剪贴内容":"未发送，已保留手机草稿");
             ui.feedback(ready()?Cue.FAILED:Cue.NETWORK);
-        }
+        } else editorTicket=null;
     }
     @Override public void delivered(String id,Link.Result result) {
         delivered(id,result,"");
@@ -184,6 +213,10 @@ final class Phone implements Link.Events {
     @Override public void delivered(String id,Link.Result result,String detail) {
         if(!accepts(id) || mode!=Mode.SENDING) return;
         pending=null;
+        if((result==Link.Result.VERIFIED || result==Link.Result.MAC_CLIPBOARD) && !"".equals(detail)){
+            result=Link.Result.UNKNOWN;
+            detail="";
+        }
         if(imageJob){
             change(Mode.IDLE);
             if(committed && result==Link.Result.MAC_CLIPBOARD) ui.notice("图片已留在 Mac 剪贴板，请按 ⌘V");
@@ -194,13 +227,7 @@ final class Phone implements Link.Events {
                     result==Link.Result.UNKNOWN ? Cue.CHECK : Cue.FAILED);
             return;
         }
-        // 成功回执只含回执号和 VERIFIED。附带留板或其他矛盾信息时保稿待核对。
-        if(result==Link.Result.VERIFIED && !"".equals(detail)){
-            result=Link.Result.UNKNOWN;
-            detail="";
-        }
         if(result==Link.Result.VERIFIED || result==Link.Result.MAC_CLIPBOARD) {
-            if(sending!=Link.Source.CLIPBOARD){recovery="";savedReview=Review.NONE;}
             review=Review.NONE;
             original=text="";
             change(Mode.IDLE);
@@ -220,15 +247,19 @@ final class Phone implements Link.Events {
             else if("NEW_COPY".equals(detail) || result==Link.Result.NEW_COPY)
                 message=uncertain?"先核对 Mac，已保留新复制内容":"未写入，已保留 Mac 新复制内容";
             else message=uncertain?"结果未核验，请先检查 Mac，未重发":
-                    editing()?"Mac 未接收，已保留手机草稿":"Mac 未接收";
+                    sending!=Link.Source.CLIPBOARD?"Mac 未接收，已保留手机草稿":"Mac 未接收";
             ui.notice(message);
             ui.feedback(uncertain?Cue.CHECK:Cue.FAILED);
         }
     }
     private void restore() {
-        if(mode==Mode.SENDING && sending==Link.Source.CLIPBOARD) { change(Mode.IDLE); return; }
-        if(empty(original)) original=text;
-        change(empty(text)?Mode.IDLE:Mode.EDITING);
+        if(!(mode==Mode.SENDING && sending==Link.Source.CLIPBOARD) && !empty(text)){
+            drafts.add(0,new Draft(text,review));
+            recovery=text;
+        }
+        review=Review.NONE;
+        text=original="";
+        change(Mode.IDLE);
     }
     private void interrupt(String reason) {
         if(mode!=Mode.SENDING && !empty(text)) review=Review.UNSENT;
@@ -251,65 +282,74 @@ final class Phone implements Link.Events {
     }
     @Override public void status(Link.Status next) {
         if(closed) return;
+        remoteDraft=false;
         status=next;
         if(next!=Link.Status.READY) {
-            if(mode==Mode.PAD) leavePad();
+            releasePointer();
+            editorTicket=null;
             if(pending!=null) { failed(pending); return; }
-        }
+        } else if(editing()) lockEditor();
         ui.update();
     }
-    void recover() {
-        if(mode!=Mode.IDLE || empty(recovery)) return;
-        review=savedReview;
-        original=text=recovery;
+    void recover(){ recover(0); }
+    void recover(int index) {
+        if(mode!=Mode.IDLE || index<0 || index>=drafts.size()) return;
+        Draft draft=drafts.remove(index);
+        recovery=drafts.isEmpty()?"":drafts.get(0).text;
+        review=draft.review;
+        original=text=draft.text;
         change(Mode.EDITING);
+    }
+    private void finishEditing(){
+        if(editorTicket!=null && ready()) link.cancel(editorTicket);
+        editorTicket=null;
     }
     void cancel() {
         if(preparingImage()){ cancelImage("已取消图片传输"); return; }
-        if(mode==Mode.PAD) { leavePad(); return; }
+        finishEditing();
         if(mode==Mode.SENDING) { ui.notice("正在等待 Mac 回执"); return; }
         boolean speaking=mode==Mode.RECORDING || mode==Mode.DRAINING || mode==Mode.POLISHING;
         String stale=pending;
         pending=null;
         capture.stop();
         if(stale!=null) link.cancel(stale);
-        if(!empty(text)){ recovery=text; savedReview=review; }
-        else if(editing()){ recovery=""; savedReview=Review.NONE; }
-        review=Review.NONE;
-        text=original="";
-        change(Mode.IDLE);
+        restore();
         if(speaking) ui.feedback(Cue.CANCEL);
     }
-    void pad() {
-        if(link.voiceOnly()){ ui.notice("远程仅支持听写"); return; }
-        if(mode==Mode.IDLE) change(Mode.PAD);
+    boolean canPoint(){
+        return ready() && !link.voiceOnly() && (mode==Mode.IDLE || mode==Mode.RECORDING);
     }
-    void leavePad() {
-        if(mode!=Mode.PAD) return;
+    private boolean dragging;
+    void releasePointer(){
+        if(!dragging) return;
+        dragging=false;
         link.pointer(Link.Action.RELEASE_ALL,0,0);
-        change(Mode.IDLE);
     }
     boolean pointer(Link.Action action,float dx,float dy) {
-        if(mode!=Mode.PAD) return false;
-        if(ready() && link.pointer(action,dx,dy)) return true;
-        leavePad();
-        if(!ready()) ui.requirePairing(); else ui.notice("触控板指令未送达");
+        if(!canPoint()) return false;
+        if(mode!=Mode.IDLE && (action==Link.Action.BACKSPACE || action==Link.Action.COPY || action==Link.Action.PASTE)) return false;
+        if(link.pointer(action,dx,dy)){
+            if(action==Link.Action.DOWN) dragging=true;
+            if(action==Link.Action.UP || action==Link.Action.RELEASE_ALL) dragging=false;
+            return true;
+        }
+        releasePointer();
         return false;
     }
-    @Override public void padDenied() {
-        if(mode==Mode.PAD) leavePad();
-        ui.notice("Mac 未执行，请检查辅助功能权限和当前输入位置");
+    @Override public void padDenied(){
+        releasePointer();
+        ui.stopGesture();
     }
     void background() {
         cancelImage("已取消图片传输");
-        if(mode==Mode.PAD) leavePad();
+        releasePointer();
         if(mode==Mode.RECORDING || mode==Mode.DRAINING || mode==Mode.POLISHING) interrupt("已停止，未发送");
     }
     void close() {
         if(closed) return;
         closed=true;
         capture.stop();
-        if(mode==Mode.PAD) link.pointer(Link.Action.RELEASE_ALL,0,0);
+        releasePointer();
         if(pending!=null && mode!=Mode.SENDING) link.cancel(pending);
         pending=null;
         link.close();

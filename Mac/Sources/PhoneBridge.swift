@@ -37,6 +37,7 @@ final class PhoneBridge {
     private var idle: Task<Void,Never>?
     private var writing = false
     private var endIntent = ""
+    private var editorTicket:String?
     private var returning:Task<Void,Never>?
     var active: Bool { current != nil }
 
@@ -46,6 +47,7 @@ final class PhoneBridge {
         server.onDisconnect = { [weak self] in self?.disconnect() }
     }
     private func clear() {
+        if audio != nil { release() }
         current = nil
         imageVersion = nil
         imageBytes = Data()
@@ -62,6 +64,7 @@ final class PhoneBridge {
     }
     func disconnect() {
         release()
+        editorTicket = nil
         let partial = latest.isEmpty ? nil : Draft(latest, partial:true)
         let unknown = writing
         let busy = active || returning != nil
@@ -108,12 +111,16 @@ final class PhoneBridge {
                   let x = Double(f[2]), let y = Double(f[3]), x.isFinite, y.isFinite,
                   abs(x)<=4096, abs(y)<=4096 else { return false }
             if f[1] == "RELEASE_ALL" { release(); return true }
-            if active || !available() || !pointer(f[1],x,y) { release(); server?.send("denied") }
+            // 只在同网收音期间允许换焦。收尾、投递、编辑及等待下一帧时仍锁住触控。
+            let pointing = audio != nil && !draining && ["MOVE","LEFT_CLICK","RIGHT_CLICK","DOWN","UP","SCROLL"].contains(f[1])
+            let idle = !active && returning == nil && editorTicket == nil
+            if !(idle || pointing) || !available() || !pointer(f[1],x,y) { release(); server?.send("denied") }
             return true
         }
         guard f.count >= 2, let uuid = UUID(uuidString:f[1]) else { return false }
         let id = f[1]
         if f[0] == "cancel", f.count == 2, body.isEmpty {
+            if id == editorTicket { editorTicket = nil }
             if id == current, !writing { clear(); feedback(.cancelled); report("手机已取消",nil) }
             return true
         }
@@ -129,6 +136,7 @@ final class PhoneBridge {
                 endIntent = String(decoding:body,as:UTF8.self)
                 guard ["","ORIGINAL","EDIT","POLISH"].contains(endIntent) else { return false }
                 guard samples > 0 else { failed(id); return true }
+                release()
                 draining = true
                 feedback(.draining)
                 sink.finish()
@@ -148,7 +156,18 @@ final class PhoneBridge {
             return true
         }
         guard used.count < 16384, used.insert(uuid).inserted else { return false }
-        guard current == nil, available() else { failed(id); return true }
+        if f[0] == "edit", f.count == 2, body.isEmpty {
+            guard !active, editorTicket == nil else { return false }
+            release()
+            editorTicket = id
+            return true
+        }
+        guard current == nil else { failed(id); return true }
+        if editorTicket != nil {
+            guard f[0] == "send", f.count == 3, ["EDITED","REFINED"].contains(f[2]) else { return false }
+            editorTicket = nil
+        }
+        guard available() else { failed(id); return true }
         release()
         returning?.cancel()
         returning = nil

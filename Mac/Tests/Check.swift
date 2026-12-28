@@ -99,6 +99,11 @@ enum Check {
             guard let value = Bundle.main.object(forInfoDictionaryKey:key) as? NSNumber else { return false }
             return CFGetTypeID(value) == CFBooleanGetTypeID() && value.boolValue
         }
+        try require(PhonePane.resultCue(.prepared) == nil && PhonePane.resultCue(.delivered(.verified)) == .verified &&
+                    PhonePane.resultCue(.delivered(.uncertainCopied)) == .check &&
+                    PhonePane.resultCue(.delivered(.copied)) == .copied &&
+                    PhonePane.resultCue(.cancelled) == .cancel && PhonePane.resultCue(.disconnected) == .network &&
+                    PhonePane.resultCue(.failed) == .failed, "手机回执分流，编辑预览不播成功音")
         let customOpening = enabled("VoicePenCustomOpening")
         let water = enabled("VoicePenWaterCues")
         for cue in Cue.allCases {
@@ -246,7 +251,7 @@ enum Check {
         try require(glass?.style == .clear && glass?.contentView != nil &&
                     glass?.tintColor == tint && capsule.appearance == nil &&
                     glass?.frame == Capsule.pill && glass?.cornerRadius == Capsule.pill.height/2 &&
-                    Capsule.pill.size == NSSize(width:166,height:44) &&
+                    Capsule.pill.size == NSSize(width:158,height:44) &&
                     Capsule.pill.midX == Capsule.size.width/2, "系统透明玻璃与居中紧凑折光")
         var quiet = Flow(), loud = Flow()
         for i in 0..<35 {
@@ -262,9 +267,9 @@ enum Check {
         try require(edge.center>0 && edge.center<=0.441 && edge.echo==edge.center && edge.tip==edge.center &&
                     RimMotion.rise(0,edge)/22<0.06 && loud.pressure()==force,"外沿同帧起动，三处限速，不改变水峰")
         let profile=RimMotion.Profile(Capsule.pill,force)
-        try require(abs(RimMotion.rise(0,force)-2.6)<0.001 && abs(RimMotion.rise(0.74,force)-2.42)<0.001 &&
-                    profile.height(at:profile.halfWidth)==0 && abs(profile.halfWidth-85.3)<0.001 &&
-                    abs(profile.height(at:profile.joint)-24.42)<0.001 &&
+        try require(abs(RimMotion.rise(0,force)-2.89)<0.001 && abs(RimMotion.rise(0.74,force)-2.65)<0.001 &&
+                    profile.height(at:profile.halfWidth)==0 && abs(profile.halfWidth-81.3)<0.001 &&
+                    abs(profile.height(at:profile.joint)-24.65)<0.001 &&
                     profile.height(at:profile.joint-1)==profile.radius &&
                     abs(profile.height(at:profile.joint+0.1)-profile.radius)<0.001 &&
                     abs(profile.joint-RimMotion.Profile(Capsule.pill,force,inset:2.25).joint)<0.001,

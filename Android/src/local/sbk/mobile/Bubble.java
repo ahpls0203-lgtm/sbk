@@ -7,7 +7,7 @@ import android.net.Uri;
 import android.os.*;
 import android.provider.Settings;
 import android.view.*;
-import android.widget.Toast;
+import android.animation.ValueAnimator;
 
 // 只接管前台明确交出的同一条连接和采集会话。系统重建、外部 Intent 均不能开录。
 public final class Bubble extends Service implements Phone.UI {
@@ -75,7 +75,10 @@ public final class Bubble extends Service implements Phone.UI {
     private WindowManager.LayoutParams layout;
     // 左上角可移动范围，边界包含悬浮键完整热区。以窗口为原点，避免重复计算系统栏。
     private final Rect travel=new Rect();
-    private final Runnable reflow=()->{ if(running==this) fitWindow(false); };
+    private final Runnable reflow=()->{
+        if(running==this && !fitWindow(false) && this.pointer==MotionEvent.INVALID_POINTER_ID &&
+                !this.appVisible && (this.snap==null || !this.snap.isRunning())) snapToSide();
+    };
     @Override public void onConfigurationChanged(android.content.res.Configuration config){
         super.onConfigurationChanged(config);
         if(bubble==null) return;
@@ -105,18 +108,49 @@ public final class Bubble extends Service implements Phone.UI {
     }
     private float startX,startY;
     private int initialX,initialY;
-    private boolean moved;
+    private boolean moved,intercepted;
+    private ValueAnimator snap;
+    private void stopSnap(){
+        if(snap!=null){ snap.cancel(); snap=null; }
+    }
+    private void snapToSide(){
+        int end=layout.x<travel.exactCenterX()?travel.left:travel.right;
+        int gap=layout.x-end;
+        if(gap==0 || running!=this) return;
+        stopSnap();
+        if(appVisible || !bubble.isShown() || !ValueAnimator.areAnimatorsEnabled()){ place(end);return; }
+        // 以屏内的一次轻回弹收住，悬浮层不越过系统安全区，纵坐标保持释放位置。
+        float rebound=Math.min(Math.abs(gap)*.08f,layout.width*.095f);
+        snap=ValueAnimator.ofFloat(0,1);
+        snap.setDuration(290);
+        snap.setInterpolator(null);
+        snap.addUpdateListener(frame->{
+            if(running!=this || appVisible || frame!=snap) return;
+            float t=(float)frame.getAnimatedValue();
+            float offset=t<.68f?gap*(float)Math.pow(1-t/.68f,2):
+                    Math.signum(gap)*rebound*(float)Math.pow(Math.sin((t-.68f)*Math.PI/.32),2);
+            place(end+Math.round(offset));
+        });
+        snap.start();
+    }
+    private void place(int value){
+        int x=Math.max(travel.left,Math.min(travel.right,value));
+        if(layout.x==x) return;
+        layout.x=x;
+        try{ manager.updateViewLayout(bubble,layout); }
+        catch(RuntimeException ex){ shutdown("悬浮键位置不可用，已停止悬浮听写"); }
+    }
     private int pointer=MotionEvent.INVALID_POINTER_ID;
     static void toggle(MainActivity app,boolean enabled){
         if(!enabled){ closeFor(app); return; }
         if(running!=null || !app.allowSide()){
-            app.notice("请先连接 Mac 并结束当前操作");return;
+            app.problem("请先连接 Mac 并结束当前操作");return;
         }
         if(!Settings.canDrawOverlays(app)){
-            app.notice("请允许显示在其他应用上层，返回后再次开启");
+            app.problem("请允许显示在其他应用上层，返回后再次开启");
             try {
                 app.startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+app.getPackageName())));
-            } catch(ActivityNotFoundException ex){ app.notice("此设备不支持悬浮权限入口"); }
+            } catch(ActivityNotFoundException ex){ app.problem("此设备不支持悬浮权限入口"); }
             return;
         }
         if(!app.speechAllowed()){
@@ -128,7 +162,7 @@ public final class Bubble extends Service implements Phone.UI {
         }
         request=new java.lang.ref.WeakReference<>(app);
         try { app.startForegroundService(new Intent(app,Bubble.class).putExtra("request",++token)); }
-        catch(RuntimeException ex){ request.clear(); app.notice("系统未允许悬浮听写"); }
+        catch(RuntimeException ex){ request.clear(); app.problem("系统未允许悬浮听写"); }
     }
     private boolean permitted(){
         KeyguardManager lock=getSystemService(KeyguardManager.class);
@@ -166,7 +200,7 @@ public final class Bubble extends Service implements Phone.UI {
         try {
             NotificationManager notices=getSystemService(NotificationManager.class);
             notices.createNotificationChannel(new NotificationChannel(CHANNEL,"悬浮听写",NotificationManager.IMPORTANCE_LOW));
-            if(!permitted()){app.notice("请开启通知和麦克风权限后重试");stopSelf();return START_NOT_STICKY;}
+            if(!permitted()){app.problem("请开启通知和麦克风权限后重试");stopSelf();return START_NOT_STICKY;}
             startForeground(NOTICE,note("已就绪 · 轻点竖键才会收音"),
                     android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
             phone=app.phone;
@@ -198,10 +232,12 @@ public final class Bubble extends Service implements Phone.UI {
                 @Override protected void onVisibilityChanged(View changed,int state){
                     super.onVisibilityChanged(changed,state);
                     if(state!=VISIBLE) cancelTouch(this);
+                    else if(running==Bubble.this) ui.post(reflow);
                 }
                 @Override protected void onWindowVisibilityChanged(int state){
                     super.onWindowVisibilityChanged(state);
                     if(state!=VISIBLE) cancelTouch(this);
+                    else if(running==Bubble.this) ui.post(reflow);
                 }
                 @Override protected void onDetachedFromWindow(){
                     cancelTouch(this);
@@ -243,7 +279,7 @@ public final class Bubble extends Service implements Phone.UI {
             app.notice("悬浮听写已就绪，切到其他应用后轻点竖键开始");
             ui.post(watch);
         } catch(RuntimeException e){
-            app.notice("悬浮听写未开启，请检查麦克风、通知和悬浮权限");
+            app.problem("悬浮听写未开启，请检查麦克风、通知和悬浮权限");
             shutdown(null);
         }
         return START_NOT_STICKY;
@@ -318,11 +354,19 @@ public final class Bubble extends Service implements Phone.UI {
         if(cue!=null) bubble.postInvalidateDelayed(cue==Phone.Cue.VERIFIED?940:1400);
     }
     @Override public void notice(String message){
-        if(running==this && !appVisible) Toast.makeText(this,message,Toast.LENGTH_SHORT).show();
+        if(running!=this || appVisible) return;
+        bubble.announceForAccessibility(message);
+        MainActivity app=owner.get();
+        if(app!=null) app.notice(message);
     }
     @Override public void requirePairing(){notice("请回到言漾 VoxRipple 连接 Mac");}
 
     private void cancelTouch(View v){
+        clearTouch(v);
+        if(running==this && v==bubble && layout!=null) snapToSide();
+    }
+    private void clearTouch(View v){
+        stopSnap();
         pointer=MotionEvent.INVALID_POINTER_ID;
         moved=false;
         v.setPressed(false);
@@ -344,8 +388,9 @@ public final class Bubble extends Service implements Phone.UI {
         int height=v.getHeight()>0?v.getHeight():layout.height;
         boolean inside=px>=0 && px<width && py>=0 && py<height;
         if(action==MotionEvent.ACTION_DOWN){
-            cancelTouch(v);
-            if(!inside) return true;
+            intercepted=snap!=null && snap.isRunning();
+            clearTouch(v);
+            if(!inside){snapToSide();return true;}
             pointer=event.getPointerId(0);
             startX=x;startY=y;
             initialX=layout.x;initialY=layout.y;
@@ -364,7 +409,7 @@ public final class Bubble extends Service implements Phone.UI {
             catch(RuntimeException ex){ cancelTouch(v);stopSelf();return true; }
         }
         if(action==MotionEvent.ACTION_UP){
-            boolean tap=v.isPressed() && inside && !moved;
+            boolean tap=v.isPressed() && inside && !moved && !intercepted;
             cancelTouch(v);
             if(tap) v.performClick();
         } else {
@@ -374,8 +419,12 @@ public final class Bubble extends Service implements Phone.UI {
         return true;
     }
     private void shutdown(String reason){
+        if(reason!=null && running==this){
+            bubble.announceForAccessibility(reason);
+            MainActivity app=owner.get();
+            if(app!=null) app.problem(reason);
+        }
         release();
-        if(reason!=null) Toast.makeText(this,reason,Toast.LENGTH_SHORT).show();
         stopSelf();
     }
     private void release(){

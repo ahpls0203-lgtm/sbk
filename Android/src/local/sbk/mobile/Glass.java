@@ -153,7 +153,7 @@ final class Glass {
             float hue=(segment+ease((band-segment-.24f)/.52f))*6/7;
             float saturation=Math.min(1,energy*1.3f)*(dark?.75f:.94f)*(1-head);
             float value=dark?1:.84f+head*.16f;
-            float fade=.23f+.39f*energy+.13f*tail*tail+(vertical?.04f:0);
+            float fade=1.25f*(.23f+.39f*energy+.13f*tail*tail+(vertical?.04f:0));
             rimColors[i]=Color.argb(byteValue(255*fade),channel(hue,saturation,value),
                     channel(hue+4,saturation,value),channel(hue+2,saturation,value));
         }
@@ -447,24 +447,95 @@ final class Glass {
             c.drawPoint(x,y+9*q,paint);
         }
     }
-    void status(Canvas c,float x,float y,Link.Status status) {
+    private final Path symbol=new Path();
+    private final Shader bead=new RadialGradient(-8,-11,40,
+            new int[]{0x87ffffff,0x189edefd,0x00bbe8ff,0x65c3edff},null,CLAMP);
+    private final Shader beadShadow=new RadialGradient(0,3,34,
+            new int[]{0,0,0x46405d85,0x00405d85},new float[]{0,.62f,.76f,1},CLAMP);
+    private final Shader arc=new LinearGradient(-22,-10,22,7,
+            new int[]{0x05ffffff,0xffffffff,0x18ffffff,0x04ffffff,0xa4ffffff,0x00ffffff},null,CLAMP);
+    private final Shader selectedEdge=new SweepGradient(0,0,
+            new int[]{0xff4290ff,0x927d6dff,0x205dbdff,0xff1bcdaa,0xff40ddfc,0x4485aeff,0xff4290ff},null);
+    // 五枚功能图只在手指滑选时出现，统一的水珠透光面下留清晰的线形。
+    void drop(Canvas c,float x,float y,int icon,float focus){
+        float size=d(26+3*focus);
+        c.save();
+        c.translate(x,y);
+        c.scale(size/26,size/26);
+        shade(beadShadow);c.drawCircle(0,3,34,paint);
+        fill(dark?0x7b0e2744:0x83eff8ff);
+        c.drawCircle(0,0,25,paint);
+        shade(bead);paint.setAlpha(dark?86:142);
+        c.drawCircle(0,0,25,paint);
+        line(edge,1.35f);c.drawCircle(0,0,24.7f,paint);
+        line(arc,2.15f);c.drawArc(-23,-23,23,23,187,153,false,paint);
+        line(arc,1.55f);c.drawArc(-22,-22,22,21,32,119,false,paint);
+        if(focus>0){
+            line(selectedEdge,3.6f);paint.setAlpha((int)(67*focus));c.drawCircle(0,0,23.6f,paint);
+            line(selectedEdge,1.8f);paint.setAlpha((int)(255*focus));c.drawCircle(0,0,24.2f,paint);
+        }
+        int color=focus>.5f?(dark?0xffffffff:0xff003e87):ink();
+        stroke(color,1.95f+.31f*focus);
+        symbol.rewind();
+        switch(icon){
+            case 0:
+                symbol.moveTo(-12,0);symbol.lineTo(-5,-8);symbol.lineTo(11,-8);
+                symbol.lineTo(11,8);symbol.lineTo(-5,8);symbol.close();
+                c.drawLine(0,-3,6,3,paint);c.drawLine(6,-3,0,3,paint);
+                break;
+            case 1:
+                c.drawRoundRect(-4,-10,10,5,3,3,paint);
+                symbol.moveTo(-8,-5);symbol.quadTo(-10,-5,-10,-2);
+                symbol.lineTo(-10,7);symbol.quadTo(-10,10,-7,10);symbol.lineTo(2,10);symbol.quadTo(4,10,4,8);
+                break;
+            case 2:
+                c.drawRoundRect(-4,-11,4,-6,2,2,paint);
+                symbol.moveTo(-4,-9);symbol.lineTo(-9,-9);symbol.lineTo(-9,10);symbol.lineTo(9,10);
+                symbol.lineTo(9,-9);symbol.lineTo(4,-9);
+                c.drawLine(-4,-1,4,-1,paint);c.drawLine(-4,4,2,4,paint);
+                break;
+            case 3:
+                symbol.moveTo(-10,10);symbol.lineTo(-8,3);symbol.lineTo(5,-10);
+                symbol.quadTo(7,-12,10,-8);symbol.lineTo(11,-6);symbol.lineTo(-3,8);symbol.close();
+                c.drawLine(2,-7,8,-2,paint);
+                break;
+            default:
+                fill(color);
+                for(int i=0;i<2;i++){
+                    float u=i==0?-2:8,v=i==0?2:-8,r=i==0?11:4;
+                    symbol.moveTo(u-r,v);symbol.quadTo(u,v-1,u,v-r);
+                    symbol.quadTo(u,v-1,u+r,v);symbol.quadTo(u,v+1,u,v+r);
+                    symbol.quadTo(u,v+1,u-r,v);
+                }
+        }
+        c.drawPath(symbol,paint);
+        c.restore();
+    }
+    // 点光源由亮心、稳定色缘和短晕组成。仅等待和异常改变节奏，已连没有周期动画。
+    private static Shader lamp(int core,int tint,int edge){
+        return new RadialGradient(0,0,1,new int[]{core,tint,edge,alpha(tint,65),alpha(tint,0)},
+                new float[]{0,.29f,.49f,.52f,1},CLAMP);
+    }
+    private final Shader readyLamp=lamp(0xffb0ffdc,0xff27e89c,0xff00885c);
+    private final Shader waitingLamp=lamp(0xfffff4c6,0xffffcb43,0xffbe7607);
+    private final Shader errorLamp=lamp(0xffffd9d7,0xffff5c65,0xffbe2340);
+    void status(Canvas c,float x,float y,Link.Status status,boolean failed,long age) {
         glass(c,x,y,d(19));
-        if(status==Link.Status.UNPAIRED){
+        if(!failed && (status==Link.Status.UNPAIRED || status==Link.Status.OFFLINE)){
             stroke(subtle(),d(1.9f));
             c.drawCircle(x,y,d(6.6f),paint);
             return;
         }
-        int color=status==Link.Status.READY?0xff008361:status==Link.Status.CONNECTING?0xffa56107:0xffc74550;
-        fill(color);
-        c.drawCircle(x,y,d(8.6f),paint);
-        stroke(Color.WHITE,d(1.9f));
-        if(status==Link.Status.READY) {
-            c.drawLine(x-d(3.5f),y,x-d(.7f),y+d(2.5f),paint);
-            c.drawLine(x-d(.7f),y+d(2.5f),x+d(3.6f),y-d(2.6f),paint);
-        } else if(status==Link.Status.CONNECTING) {
-            c.drawArc(x-d(3.6f),y-d(3.6f),x+d(3.6f),y+d(3.6f),-76,255,false,paint);
-        }
-        else c.drawLine(x-d(3.2f),y,x+d(3.2f),y,paint);
+        float glow=age<0?0:(float)(.5-.5*Math.cos(age*Math.PI/(failed?235:820)));
+        boolean steady=status==Link.Status.READY && !failed;
+        float radius=d(steady?15:13+3*glow);
+        c.save();
+        c.translate(x,y);
+        c.scale(radius,radius);
+        shade(failed?errorLamp:steady?readyLamp:waitingLamp);
+        if(!steady && age>=0) paint.setAlpha((int)(188+67*glow));
+        c.drawCircle(0,0,1,paint);
+        c.restore();
     }
     void more(Canvas c,float x,float y) {
         glass(c,x,y,d(19));

@@ -17,6 +17,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
     private var confirming = false
     private let port: UInt16 = 38917
     var didChange: () -> Void = {}
+    var sound:(Cue?) -> Void = { _ in }
     var active: Bool { bridge.active }
     var isOn: Bool { server != nil }
     var title: String {
@@ -62,16 +63,25 @@ final class PhonePane: NSObject, NSWindowDelegate {
             self.didChange()
         }
         var meter = Meter()
+        var opening = false
         bridge.feedback = { [weak self] event in
             guard let self, !self.session.running, !self.session.blocked, self.session.allowed() else { return }
             let hud = self.session.hud, now = self.session.now
             switch event {
             case .start:
+                self.sound(nil)
+                opening = true
                 meter = Meter()
                 hud.begin(now,animate:true)
-            case .audio(let block): hud.volume(meter.windows(block),now:now)
+            case .audio(let block):
+                guard block.frameLength > 0 else { return }
+                hud.volume(meter.windows(block),now:now)
+                if opening {
+                    opening = false
+                    if self.session.options.soundsOn { self.sound(self.session.options.cloud ? .start : .local) }
+                }
             case .transcript(let text): hud.update(text,now:now)
-            case .draining: hud.pause(now:now)
+            case .draining: opening = false; hud.pause(now:now)
             case .working: hud.begin(now,message:"处理中")
             case .prepared: hud.end("已返回手机，尚未写入",now:now,symbol:.stored)
             case .delivered(let outcome):
@@ -81,11 +91,23 @@ final class PhonePane: NSObject, NSWindowDelegate {
             case .disconnected: hud.end("手机连接中断",now:now,attention:true,symbol:.network)
             case .failed: hud.end("手机处理未完成",now:now,attention:true,symbol:.failed)
             }
+            guard let cue = Self.resultCue(event) else { return }
+            opening = false
+            if self.session.options.soundsOn { self.sound(cue) }
         }
         bridge.usage = { [weak self] text,duration in
             guard let self, self.session.allowed() else { return }
             self.session.options.usage.add(text:text,duration:duration)
             self.session.options.save()
+        }
+    }
+    static func resultCue(_ event:PhoneBridge.Feedback) -> Cue? {
+        switch event {
+        case .delivered(let outcome): return Cue(Session.mark(outcome))
+        case .cancelled: return .cancel
+        case .failed: return .failed
+        case .disconnected: return .network
+        case .start, .audio, .transcript, .draining, .working, .prepared: return nil
         }
     }
     private static func addresses() -> [String] {
@@ -191,6 +213,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
             }
             server.onState = { [weak self] in
                 guard let self else { return }
+                if self.server?.connected != true { self.pad.enabled = false }
                 self.reveal = false
                 if self.window?.isVisible == true { self.draw() }
                 self.didChange()
@@ -240,7 +263,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
     }
     @objc private func touch(_ sender: NSButton) {
         guard session.allowed() else { return }
-        guard server?.remote == false else { return }
+        guard server?.remote == false, server?.connected == true else { return }
         pad.enabled = sender.state == .on && AXIsProcessTrusted() && CGPreflightPostEventAccess()
         status = sender.state == .on && !pad.enabled ? "请先在系统设置中允许辅助功能" : ""
         draw()
@@ -323,6 +346,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
                 label(server?.relayStatus ?? "",307,13,.regular,.secondaryLabelColor)
             } else {
                 let check = NSButton(checkboxWithTitle:"本次允许使用触控板",target:self,action:#selector(touch))
+                check.isEnabled = online
                 check.state = pad.enabled ? .on : .off
                 put(check,117,304,180,25)
             }

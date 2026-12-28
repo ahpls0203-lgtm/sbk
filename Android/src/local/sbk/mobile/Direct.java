@@ -27,7 +27,8 @@ final class Direct implements Link {
     private volatile Status state;
     private Engine engine=Engine.UNKNOWN;
     private String detail="", route="";
-    private boolean closed;
+    private boolean closed,connectionError;
+    public boolean connectionError(){return connectionError;}
     Direct(Identity identity,Executor ui) { this(identity,ui,null); }
     Direct(Identity identity,Executor ui,Wire.RelaySite site) {
         this.site=site;
@@ -55,6 +56,7 @@ final class Direct implements Link {
     }
     private void change(Status next,String message){
         if(next!=Status.READY) engine=Engine.UNKNOWN;
+        connectionError=next==Status.OFFLINE && !message.isEmpty();
         state=next; detail=message;
         if(!closed && events!=null) events.status(next);
     }
@@ -91,7 +93,7 @@ final class Direct implements Link {
         private final Wire.Peer peer;
         private volatile SSLSocket socket;
         private volatile boolean ended;
-        private volatile boolean intentEnabled;
+        private volatile boolean intentEnabled,editorAware;
         private volatile Thread pump;
         private volatile long lastRead;
         private final String remote;
@@ -146,6 +148,7 @@ final class Direct implements Link {
                         failure=pairing?"邀请已过期或不可用，请在 Mac 刷新配对码":"Mac 未接受连接，请检查配对和连接开关";
                         Wire hello=new Wire(in);
                         if(!hello.matches("challenge",2)) throw new IOException();
+                        editorAware=remote.isEmpty() && java.util.Arrays.equals(hello.body,"EDITOR".getBytes(StandardCharsets.US_ASCII));
                         out.write(Wire.proof(peer,key,Wire.decode(hello.fields[1],32)));
                         Wire reply=new Wire(in);
                         if(pairing){
@@ -261,6 +264,10 @@ final class Direct implements Link {
         streaming=null;
         Session owner=active;
         return offer("finish "+id+" "+next,owner!=null && owner.intentEnabled ? intent.getBytes(StandardCharsets.US_ASCII):null);
+    }
+    public boolean beginEditing(String id){
+        Session owner=active;
+        return !voiceOnly() && owner!=null && owner.editorAware && offer("edit "+id,null);
     }
     public synchronized void cancel(String id) {
         if(id.equals(streaming)) streaming=null;

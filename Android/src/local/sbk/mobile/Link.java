@@ -20,6 +20,7 @@ public interface Link {
     void attach(Events events);
     Status status();
     default Engine engine(){return Engine.UNKNOWN;}
+    default boolean connectionError(){ return false; }
     default boolean voiceOnly(){ return false; }
     boolean start(String id);
     // 唯一允许从音频线程调用的方法。16 kHz、单声道、有符号 PCM16 小端，队列满必须拒绝。
@@ -27,6 +28,7 @@ public interface Link {
     boolean finish(String id);
     default boolean finish(String id,String intent){ return finish(id); }
     void cancel(String id);
+    default boolean beginEditing(String id){ return false; }
     boolean polish(String id, String original);
     boolean send(String id, Source source, String text);
     default boolean beginImage(String id){return false;}

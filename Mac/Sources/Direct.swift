@@ -33,7 +33,8 @@ private final class PhonePipe {
                 guard let self, self.server != nil else { return }
                 switch state {
                 case .ready:
-                    self.send("challenge " + self.nonce.wire64)
+                    // 可选能力标记仅供同网客户端决定是否发送编辑锁，不参与配对身份验证。
+                    self.send("challenge " + self.nonce.wire64,self.server?.remote == false ? Data("EDITOR".utf8) : Data())
                     self.read()
                 case .failed, .cancelled: self.close()
                 default: break

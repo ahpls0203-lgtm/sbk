@@ -18,17 +18,17 @@ final class Home extends FrameLayout {
     private final Phone phone;
     private final View voice, menu, connection;
     private final Pad pad;
-    private final TextView transcript,tail,discard,confirm,paste,copy,erase,editorTitle;
+    private final TextView transcript,tail,discard,confirm,editorTitle;
     private final EditText editor;
+    private final TextView issue;
     private final ScrollView scroll;
     private final int slop;
     private final Rim rim=new Rim();
     private Motion motion=new Motion();
     private float x,y,r,voiceRadius,head,corner,startX,startY,waitX,waitY;
     private int top,bottom,left,right;
-    private boolean moved,held,lookback,touching,erasing;
+    private boolean moved,held,lookback,touching;
     private Phone.Mode previous;
-    private Phone.End destination;
     private boolean waiting;
     private boolean micDown;
     private long feedbackAt=-1000;
@@ -37,20 +37,35 @@ final class Home extends FrameLayout {
     private long lastMenu=-1000;
     private String rendered="";
     private final Runnable openMenu=()->{ lastMenu=-1000; appSettings(); };
-    private final Runnable enterPad=()->{
-        if(!moved && idle()) { held=true; haptic(); enterPadMode(); }
-    };
-    private final Runnable repeatErase=new Runnable(){
-        @Override public void run(){
-            if(erasing && phone.pointer(Link.Action.BACKSPACE,0,0)) postDelayed(this,78);
-        }
-    };
+    private boolean shortcuts,tracking;
+    private int selected=-1;
+    private float magnetX,magnetY;
+    private final float[] focus={0,0,0};
+    private long focusAt;
+    private final Paint clearText=new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Shader halo=new RadialGradient(0,0,1,
+            new int[]{Color.BLACK,Color.BLACK,Color.TRANSPARENT},new float[]{0,.72f,1},Shader.TileMode.CLAMP);
+    private boolean signalError;
+    private Link.Status signal;
+    private long signalSince;
+    private static final int ERASE=0x7f0a0005;
+    private static final String[] KEY_LABEL={"Mac 退格","复制到 Mac 剪贴板","从 Mac 剪贴板粘贴"};
+    private static final Link.Action[] KEYS={Link.Action.BACKSPACE,Link.Action.COPY,Link.Action.PASTE};
+    private final Runnable showKeys=()->openKeys();
+    private void openKeys(){
+        if(!tracking || moved || !idle()) return;
+        held=true;
+        lightMic(false);
+        if(!phone.canPoint()) return;
+        shortcuts=true;
+        haptic();
+        invalidate();
+    }
     private void lightMic(boolean down){
         if(micDown==down) return;
         micDown=down;
         invalidate();
     }
-    private void enterPadMode(){ lightMic(false); phone.pad(); }
     private void appSettings(){ app.settings(); }
     private boolean idle(){ return phone.mode==Phone.Mode.IDLE; }
     private void haptic(){ performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK); }
@@ -67,7 +82,34 @@ final class Home extends FrameLayout {
         setWillNotDraw(false);
         pad=new Pad(activity);
         addView(pad);
-        scroll=new ScrollView(activity);
+        clearText.setShader(halo);
+        clearText.setBlendMode(BlendMode.DST_OUT);
+        scroll=new ScrollView(activity){
+            // 仅在拖选时让字在两枚镜片附近渐隐，正文的滚动位置与换行不变。
+            @Override protected void dispatchDraw(Canvas c){
+                float y=dropY()-getTop(),r=d(54);
+                if(!moved || phone.mode!=Phone.Mode.RECORDING || y-r>=getHeight()){
+                    super.dispatchDraw(c);return;
+                }
+                // ScrollView 的子画布以整篇稿件为坐标系，裁层与光心要一起随滚动偏移。
+                int offset=getScrollY();
+                int layer=c.saveLayer(0,offset,getWidth(),offset+getHeight(),null);
+                super.dispatchDraw(c);
+                for(int i=0;i<2;i++){
+                    c.save();
+                    c.translate(dropX(i,false)-getLeft(),y+offset);
+                    c.scale(r,r);
+                    c.drawCircle(0,0,1,clearText);
+                    c.restore();
+                }
+                c.restoreToCount(layer);
+            }
+            @Override public boolean onTouchEvent(MotionEvent event){
+                if(event.getActionMasked()==MotionEvent.ACTION_DOWN &&
+                   !canScrollVertically(-1) && !canScrollVertically(1)) return false;
+                return super.onTouchEvent(event);
+            }
+        };
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setOverScrollMode(OVER_SCROLL_NEVER);
         transcript=new TextView(activity);
@@ -86,7 +128,7 @@ final class Home extends FrameLayout {
         editor.addTextChangedListener(new TextWatcher(){
             public void beforeTextChanged(CharSequence s,int start,int count,int after){}
             public void onTextChanged(CharSequence s,int start,int before,int count){}
-            public void afterTextChanged(Editable s){ phone.edit(s.toString()); }
+            public void afterTextChanged(Editable s){ phone.edit(s.toString()); refreshDiscard(); }
         });
         addView(editor);
         editorTitle=new TextView(activity);
@@ -99,12 +141,18 @@ final class Home extends FrameLayout {
         voice=button("语音输入",v->app.voice());
         voice.setSoundEffectsEnabled(false);
         voice.setOnTouchListener(this::voiceTouch);
-        voice.setOnLongClickListener(v->{if(!idle()) return false;enterPadMode();return true;});
         menu=button("设置，双击发送剪贴文字、链接或单张图片",v->menuTap());
         connection=new View(activity);
         connection.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
         connection.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
         addView(connection);
+        issue=new TextView(activity);
+        clearIssue=()->issue.setVisibility(GONE);
+        issue.setGravity(Gravity.CENTER);
+        issue.setTextSize(14);
+        issue.setVisibility(GONE);
+        issue.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+        addView(issue);
         // 读屏用户通过动作菜单进入拖动的两个分支；普通双击激活设置不会读取剪贴板。
         AccessibilityDelegate delegate=new AccessibilityDelegate(){
             @Override public void onInitializeAccessibilityNodeInfo(View host,AccessibilityNodeInfo info){
@@ -113,6 +161,9 @@ final class Home extends FrameLayout {
                 if(host==voice && phone.mode==Phone.Mode.RECORDING){
                     info.addAction(new AccessibilityNodeInfo.AccessibilityAction(EDIT,"停止并编辑原稿"));
                     info.addAction(new AccessibilityNodeInfo.AccessibilityAction(REFINE,"停止并预览润色"));
+                } else if(host==voice && idle() && phone.canPoint()){
+                    for(int i=0;i<KEYS.length;i++)
+                        info.addAction(new AccessibilityNodeInfo.AccessibilityAction(ERASE+i,KEY_LABEL[i]));
                 } else if(host==menu && idle()){
                     info.addAction(new AccessibilityNodeInfo.AccessibilityAction(SEND_CLIP,"发送剪贴内容到 Mac"));
                 }
@@ -122,6 +173,9 @@ final class Home extends FrameLayout {
                 if(host==voice && (action==EDIT || action==REFINE) && phone.mode==Phone.Mode.RECORDING){
                     resetTouch();
                     phone.end(action==EDIT?Phone.End.EDIT:Phone.End.POLISH);return true;
+                }
+                if(host==voice && idle() && action>=ERASE && action<ERASE+KEYS.length){
+                    resetTouch();return phone.pointer(KEYS[action-ERASE],0,0);
                 }
                 if(host==menu){
                     if(action==AccessibilityNodeInfo.ACTION_CLICK){ resetTouch();app.settings();return true; }
@@ -136,13 +190,12 @@ final class Home extends FrameLayout {
         tail.setContentDescription("回到最新");
         discard=chip("取消",v->{if(phone.mode==Phone.Mode.PREVIEW) phone.raw(); else phone.cancel();});
         confirm=chip("发送到 Mac",v->phone.confirm());
-        erase=chip("退格",v->phone.pointer(Link.Action.BACKSPACE,0,0));
-        erase.setOnTouchListener(this::eraseTouch);
-        copy=chip("复制",v->phone.pointer(Link.Action.COPY,0,0));
-        paste=chip("粘贴",v->phone.pointer(Link.Action.PASTE,0,0));
         scroll.setOnTouchListener((v,event)->{
             int a=event.getActionMasked();
-            if(a==MotionEvent.ACTION_DOWN) touching=true;
+            if(a==MotionEvent.ACTION_DOWN){
+                if(!v.canScrollVertically(-1) && !v.canScrollVertically(1)) return false;
+                touching=true;
+            }
             if(a==MotionEvent.ACTION_UP || a==MotionEvent.ACTION_CANCEL) {
                 touching=false;
                 if(!lookback) toEnd();
@@ -163,6 +216,13 @@ final class Home extends FrameLayout {
             requestLayout();
             return insets;
         });
+    }
+    private final Runnable clearIssue;
+    void problem(String message){
+        removeCallbacks(clearIssue);
+        issue.setText(message);
+        issue.setVisibility(VISIBLE);
+        postDelayed(clearIssue,4200);
     }
     private void styleText(TextView label){
         label.setTextSize(22);
@@ -197,8 +257,9 @@ final class Home extends FrameLayout {
         editor.setHighlightColor(dark?0x704fa9ff:0x56569eff);
         if(editor.getTextCursorDrawable()!=null) editor.getTextCursorDrawable().setTint(glass.primary());
         editorTitle.setTextColor(glass.ink());
+        issue.setTextColor(glass.ink());
         transcript.setTextColor(glass.ink());
-        for(TextView v:new TextView[]{tail,discard,confirm,erase,copy,paste}){
+        for(TextView v:new TextView[]{tail,discard,confirm}){
             boolean primary=v==confirm || v==tail;
             GradientDrawable bg=new GradientDrawable();
             bg.setCornerRadius(d(28));
@@ -209,17 +270,28 @@ final class Home extends FrameLayout {
         }
         invalidate();
     }
+    private void refreshDiscard(){
+        if(!phone.editing()) return;
+        String title=phone.mode==Phone.Mode.PREVIEW?"用原文":
+                (phone.needsLocal() || !phone.ready()) && !phone.text.trim().isEmpty()?"暂存":"取消";
+        if(!title.contentEquals(discard.getText())) discard.setText(title);
+    }
     void update(){
         Phone.Mode mode=phone.mode;
         boolean changed=previous!=mode;
-        boolean isPad=mode==Phone.Mode.PAD;
+        boolean failed=phone.link.connectionError();
+        if(signal!=phone.status || signalError!=failed){
+            signal=phone.status;signalError=failed;signalSince=SystemClock.uptimeMillis();
+            resetTouch();
+        }
         boolean live=mode==Phone.Mode.RECORDING;
         boolean showText=live || mode==Phone.Mode.DRAINING || mode==Phone.Mode.POLISHING;
         String state=phone.status==Link.Status.READY?"已连接 Mac":phone.status==Link.Status.CONNECTING?"正在连接 Mac":
-                phone.status==Link.Status.OFFLINE?"Mac 已断开":"未配对";
+                failed?"Mac 连接异常":phone.status==Link.Status.OFFLINE?"Mac 已断开":"未配对";
         if(!state.equals(connection.getContentDescription())) connection.setContentDescription(state);
         if(changed){
             resetTouch();
+            clearIssue.run();
             cue=null;waiting=false;
             if(live) {
                 motion=new Motion();
@@ -234,24 +306,30 @@ final class Home extends FrameLayout {
             if(phone.editing()){
                 editor.setText(phone.text);
                 editor.setSelection(editor.length());
-                discard.setText(mode==Phone.Mode.PREVIEW?"用原文":"取消");
                 editorTitle.setText(phone.review!=Phone.Review.NONE?phone.review.title:
                         mode==Phone.Mode.PREVIEW?"润色预览":"编辑原稿");
-                confirm.setText(phone.review.uncertain?"核对后重发":mode==Phone.Mode.PREVIEW?"确认发送":"发送到 Mac");
             }
             visible(editorTitle,phone.editing());
             visible(editor,phone.editing());
             visible(confirm,phone.editing()); visible(discard,phone.editing());
-            visible(voice,live || isPad || idle());
-            visible(pad,isPad); visible(erase,isPad); visible(copy,isPad); visible(paste,isPad);
+            visible(voice,live || idle());
             visible(scroll,showText); visible(tail,lookback && showText);
-            voice.setContentDescription(live?"停止听写，拖动可编辑或润色":isPad?"返回语音":"语音输入，长按进入触控板");
-            voice.setLongClickable(idle());
+            voice.setContentDescription(live?"停止听写，拖动可编辑或润色":"语音输入，长按下半部可操作 Mac 退格、复制、粘贴");
             voice.setStateDescription(live?"收音中":null);
             menu.setEnabled(!phone.busy() && !live);
             previous=mode;
             requestLayout();
         }
+        // 换线、断开或重连不切换编辑态，也必须同步按钮，不能重设正文和光标。
+        if(phone.editing()){
+            refreshDiscard();
+            boolean local=phone.needsLocal();
+            confirm.setEnabled(!local && phone.ready());
+            confirm.setAlpha(confirm.isEnabled()?1f:.65f);
+            confirm.setText(local?"回同网后发送":!phone.ready()?"连接后发送":
+                    phone.review.uncertain?"核对后重发":mode==Phone.Mode.PREVIEW?"确认发送":"发送到 Mac");
+        }
+        visible(pad,phone.canPoint());
         if(showText && !rendered.equals(phone.text)){
             rendered=phone.text;
             motion.update(rendered,SystemClock.uptimeMillis());
@@ -294,9 +372,7 @@ final class Home extends FrameLayout {
         head=top+Math.max(d(24),Math.min(d(30),h*.115f));
         // 主键和录音、等待、回执共用同一坐标系。短横屏给右侧回看留足热区。
         boolean shortScreen=h<d(370);
-        boolean padMode=phone.mode==Phone.Mode.PAD;
         r=Math.min(shortScreen?d(26):d(36),w*.122f);
-        if(padMode) r=shortScreen?Math.min(d(22),Math.max(d(15),(w*.5f-d(120))*.5f)):d(26);
         y=top+h*.80f;
         int side=Math.round(Math.max(d(16),Math.min(d(34),w*.082f)));
         float start=head+Math.max(d(26),Math.min(d(39),h*.13f));
@@ -305,7 +381,7 @@ final class Home extends FrameLayout {
         float chipHeight=d(48);
         float footer=edge-Math.max(chipHeight/2+d(10),Math.min(d(48),h*.16f));
         float editorEnd=footer-Math.max(chipHeight/2+d(8),Math.min(d(43),h*.13f));
-        // 短屏把回看和触板操作横排，控件优先保证 48dp 命中区。正文始终避开按钮。
+        // 短屏把回看和语音键横排，控件优先保证 48dp 命中区。正文始终避开按钮。
         float hit=Math.max(d(24),r);
         voiceRadius=2*r;
         y=Math.min(y,edge-hit-d(8));
@@ -318,6 +394,7 @@ final class Home extends FrameLayout {
         box(menu,getWidth()-right-d(39),head,d(56),d(48));
         box(connection,left+d(39),head,d(48),d(48));
         box(editorTitle,x,head,w-d(140),d(40));
+        box(issue,x,head,w-d(132),d(56));
         box(voice,x,y,2*voiceRadius,2*hit);
         box(scroll,x,(start+end)/2,w-2*side,end-start);
         if(scroll.getVisibility()==VISIBLE && !touching && !lookback) {
@@ -328,15 +405,9 @@ final class Home extends FrameLayout {
         float chip=Math.min(w*.35f,d(162));
         box(discard,x-chip*.56f,footer,chip,chipHeight);
         box(confirm,x+chip*.56f,footer,chip,chipHeight);
-        float width=shortScreen?Math.min(d(86),(w/2-voiceRadius-d(24))/2):Math.min(d(95),w*.26f);
-        float bar=shortScreen?y:y-hit-d(43);
-        float padEnd=bar-(shortScreen?hit+d(8):d(32));
-        box(pad,x,(start+padEnd)/2,w-2*side,padEnd-start);
-        float dx=voiceRadius+d(8)+width/2;
-        box(erase,x-(shortScreen?dx:width*1.14f),bar,width,chipHeight);
-        box(copy,shortScreen?x+dx:x,bar,width,chipHeight);
-        box(paste,x+(shortScreen?dx+width+d(8):width*1.14f),bar,width,chipHeight);
+        box(pad,getWidth()/2f,getHeight()/2f,getWidth(),getHeight());
     }
+    int settingsHeight(){return Math.max(1,(int)(y-Math.max(d(24),r)-d(24))-top);}
     private void menuTap(){
         long now=SystemClock.uptimeMillis();
         removeCallbacks(openMenu);
@@ -345,60 +416,97 @@ final class Home extends FrameLayout {
             if(idle()) app.sendClipboard(); else app.settings();
         } else { lastMenu=now; postDelayed(openMenu,ViewConfiguration.getDoubleTapTimeout()); }
     }
-    private boolean eraseTouch(View v,MotionEvent e){
-        switch(e.getActionMasked()){
-            case MotionEvent.ACTION_DOWN:
-                erasing=true;
-                v.performClick();
-                if(erasing) postDelayed(repeatErase,420);
-                break;
-            case MotionEvent.ACTION_MOVE:
-                if(e.getX()>=0 && e.getX()<=v.getWidth() && e.getY()>=0 && e.getY()<=v.getHeight()) break;
-                erasing=false;removeCallbacks(repeatErase);break;
-            default: erasing=false;removeCallbacks(repeatErase);break;
+    // 手指从主键起步，浮珠的位置与命中使用相同的屏幕坐标。回到键上或拖远即放弃。
+    private float dropX(int i,boolean keys){
+        float spacing=Math.min(d(keys?72:89),(getWidth()-left-right)*.27f);
+        return x+(keys?i-1:2*i-1)*spacing;
+    }
+    private float dropY(){return Math.max(top+d(30),y-r-d(51));}
+    private void choose(float px,float py,boolean keys){
+        float distance=d(33);
+        int next=-1;
+        if(py<y-r-d(6)) for(int i=0;i<(keys?3:2);i++){
+            float dx=px-dropX(i,keys),dy=py-dropY();
+            float delta=(float)Math.hypot(dx,dy);
+            if(delta<distance){
+                distance=delta; next=i;
+                float pull=ValueAnimator.areAnimatorsEnabled()?.15f:0;
+                magnetX=pull*dx;magnetY=pull*dy;
+            }
         }
-        return true;
+        if(selected!=next && next>=0){
+            haptic();
+            announceForAccessibility(keys?KEY_LABEL[next]:next==0?"编辑原稿":"预览润色");
+        }
+        selected=next;
     }
     private boolean voiceTouch(View v,MotionEvent e){
-        int a=e.getActionMasked();
-        if(a==MotionEvent.ACTION_DOWN){
-            removeCallbacks(openMenu); lastMenu=-1000;
-            startX=e.getRawX(); startY=e.getRawY(); moved=held=false;
-            if(idle()) glass.touchLight(e.getX()/Math.max(1,v.getWidth()),e.getY()/Math.max(1,v.getHeight()));
-            lightMic(idle());
-            if(idle()) postDelayed(enterPad,ViewConfiguration.getLongPressTimeout());
+        int action=e.getActionMasked();
+        if(action==MotionEvent.ACTION_CANCEL || e.getPointerCount()!=1 || (e.getFlags()&MotionEvent.FLAG_CANCELED)!=0){
+            resetTouch();return true;
+        }
+        if(action==MotionEvent.ACTION_DOWN){
+            resetTouch();
+            tracking=true; held=false;
+            startX=e.getRawX();startY=e.getRawY();
+            if(idle()){
+                glass.touchLight(e.getX()/v.getWidth(),e.getY()/v.getHeight());
+                lightMic(true);
+                if(e.getY()>=v.getHeight()/2f) postDelayed(showKeys,ViewConfiguration.getLongPressTimeout());
+            }
             return true;
         }
-        if(a==MotionEvent.ACTION_CANCEL || e.getPointerCount()>1 || (e.getFlags()&MotionEvent.FLAG_CANCELED)!=0){
-            resetTouch(); invalidate();return true;
-        }
-        if(held) return true;
-        float dx=e.getRawX()-startX,dy=e.getRawY()-startY;
-        if(Math.hypot(dx,dy)>slop){ moved=true; removeCallbacks(enterPad); }
-        if(moved || a==MotionEvent.ACTION_UP) lightMic(false);
-        else if(micDown && a==MotionEvent.ACTION_MOVE){
-            glass.touchLight(e.getX()/Math.max(1,v.getWidth()),e.getY()/Math.max(1,v.getHeight()));
-        }
-        if(phone.mode==Phone.Mode.RECORDING && moved && !held){
-            Phone.End next=dy<-d(47) && Math.abs(dx)>d(36)?(dx<0?Phone.End.EDIT:Phone.End.POLISH):null;
-            if(next!=null && next!=destination) haptic();
-            destination=next;
-        }
-        if(a==MotionEvent.ACTION_UP){
-            removeCallbacks(enterPad);
-            if(!held && !moved) v.performClick();
-            else if(!held && destination!=null) phone.end(destination);
-            destination=null;moved=false;held=true;
+        if(!tracking) return true;
+        if(Math.hypot(e.getRawX()-startX,e.getRawY()-startY)>slop){
+            if(!moved) scroll.invalidate();
+            moved=true;removeCallbacks(showKeys);lightMic(false);
+        } else if(micDown && action==MotionEvent.ACTION_MOVE)
+            glass.touchLight(e.getX()/v.getWidth(),e.getY()/v.getHeight());
+        if(shortcuts || (phone.mode==Phone.Mode.RECORDING && moved))
+            choose(v.getLeft()+e.getX(),v.getTop()+e.getY(),shortcuts);
+        if(action==MotionEvent.ACTION_UP){
+            boolean click=!held && !moved, keys=shortcuts;
+            int chosen=selected;
+            resetTouch();
+            if(click) v.performClick();
+            else if(chosen>=0){
+                if(keys && idle()) phone.pointer(KEYS[chosen],0,0);
+                else if(!keys && phone.mode==Phone.Mode.RECORDING)
+                    phone.end(chosen==0?Phone.End.EDIT:Phone.End.POLISH);
+            }
         }
         invalidate();
         return true;
     }
+    void stopPad(){pad.cancelGesture();}
     void resetTouch(){
         lightMic(false);
-        removeCallbacks(openMenu);removeCallbacks(repeatErase);removeCallbacks(enterPad);
-        lastMenu=-1000;erasing=moved=false;held=true;
-        destination=null;
+        removeCallbacks(openMenu);removeCallbacks(showKeys);
+        lastMenu=-1000;
+        selected=-1;
+        java.util.Arrays.fill(focus,0);
+        focusAt=0;
+        if(moved) scroll.invalidate();
+        held=true; tracking=moved=shortcuts=false;
         pad.cancelGesture();
+        invalidate();
+    }
+    @Override protected void dispatchDraw(Canvas c){
+        super.dispatchDraw(c);
+        if(!shortcuts && !(moved && phone.mode==Phone.Mode.RECORDING)) return;
+        boolean animate=ValueAnimator.areAnimatorsEnabled();
+        long now=SystemClock.uptimeMillis();
+        float t=animate?Math.min(1,(focusAt==0?16:now-focusAt)/90f):1;
+        focusAt=now;
+        for(int i=0;i<(shortcuts?3:2);i++){
+            boolean over=i==selected;
+            float goal=over?1:0;
+            focus[i]+=Math.signum(goal-focus[i])*Math.min(Math.abs(goal-focus[i]),t);
+            if(focus[i]!=goal) postInvalidateOnAnimation();
+            float strength=focus[i]*focus[i]*(3-2*focus[i]);
+            glass.drop(c,dropX(i,shortcuts)+(over?magnetX:0),
+                    dropY()+(over?magnetY:0)-(animate?d(3)*strength:0),shortcuts?i:i+3,strength);
+        }
     }
     private void label(Canvas c,String value,float cx,float cy,float size,int color){
         glass.fill(color);
@@ -419,7 +527,10 @@ final class Home extends FrameLayout {
             if(!reduced && (pearl || elapsed<350)) postInvalidateOnAnimation();
             else postInvalidateDelayed((pearl?940:1050)-elapsed);
         }
-        glass.status(c,left+d(39)+shift,head,phone.status);
+        long age=now-signalSince;
+        boolean pulse=!reduced && (phone.status==Link.Status.CONNECTING || signalError && age<940);
+        if(pulse) postInvalidateOnAnimation();
+        glass.status(c,left+d(39),head,phone.status,signalError,pulse?age:-1);
         glass.more(c,getWidth()-right-d(39),head);
         if(idle()) {
             c.save();
@@ -434,28 +545,11 @@ final class Home extends FrameLayout {
             }
             float strength=reduced?.24f:.15f*motion.breathe(now)+.25f*motion.center+.29f*motion.energy;
             rim.draw(c,glass,getWidth(),getHeight(),corner,phase,strength,motion.energy);
-            if(moved){
-                for(int sign:new int[]{-1,1}){
-                    float cx=x+sign*Math.min(d(96),getWidth()*.25f),cy=y-d(88);
-                    boolean over=destination==(sign<0?Phone.End.EDIT:Phone.End.POLISH);
-                    glass.glass(c,cx,cy,d(over?35:28));
-                    label(c,sign<0?"编辑":"润色",cx,cy,14,glass.ink());
-                }
-            } else if(waiting && !lookback){
+            if(!moved && waiting && !lookback){
                 label(c,phone.text.isEmpty()?"正在收音":"等待转写",waitX,waitY,14,Glass.alpha(glass.ink(),180));
             }
             glass.liquid(c,x,y,r,false,micDown,motion,false,null,0,reduced);
             if(!reduced) postInvalidateOnAnimation();
-        } else if(phone.mode==Phone.Mode.PAD){
-            float w=pad.getWidth(),h=pad.getHeight();
-            RectF box=glass.rect;
-            box.set(pad.getLeft(),pad.getTop(),pad.getRight(),pad.getBottom());
-            glass.fill(glass.dark?0x14000000:0x3dffffff);
-            c.drawRoundRect(box,d(28),d(28),glass.paint);
-            glass.stroke(glass.dark?0x4affffff:0xd0ffffff,d(1));
-            c.drawRoundRect(box,d(28),d(28),glass.paint);
-            label(c,"触控板",pad.getLeft()+w/2,pad.getTop()+h/2,17,Glass.alpha(glass.ink(),100));
-            glass.liquid(c,x,y,r,false,micDown,null,false,null,0,reduced);
         } else if(phone.editing()){
             editorTitle.setTranslationX(shift);
         } else if(phone.busy()){

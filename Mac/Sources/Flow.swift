@@ -120,7 +120,9 @@ struct Flow {
         func strength(_ delay:Int) -> Double {
             let end = wave.count - delay
             let peak = wave[end-3..<end].max() ?? 0
-            return pow(max(0,min(1,(peak-0.018)/0.82)),0.77)
+            let strength = pow(max(0,min(1,(peak-0.018)/0.82)),0.77)
+            // 弱声和中等音节略抬起，满幅、静音及传导时差不变。
+            return strength + 0.16*strength*(1-strength)
         }
         return Pressure(center:max(reflection,strength(0)),echo:strength(11),tip:strength(19))
     }

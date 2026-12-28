@@ -62,7 +62,7 @@ struct RimMotion {
         // 中央与双肩交叠时取平滑插值，避免两个峰相加。与圆弧相接处斜率归零。
         let f=min(1,u/0.74)
         let w=blend(f*f)
-        return 2.6*power.center*(1-w)+2.42*power.echo*w
+        return 2.89*power.center*(1-w)+2.65*power.echo*w
     }
     // 圆端接走肩部升幅，所有内退线使用同一个切点。总宽只由端部包络决定。
     struct Profile {
@@ -379,7 +379,7 @@ enum HUDMark: String {
 @MainActor
 final class Capsule: NSView {
     static let size = NSSize(width: 180, height: 60)
-    static let pill = NSRect(x: 7, y: 9, width: 166, height: 44)
+    static let pill = NSRect(x: 11, y: 9, width: 158, height: 44)
     struct Accessibility {
         let reduceMotion: Bool
         let reduceTransparency: Bool

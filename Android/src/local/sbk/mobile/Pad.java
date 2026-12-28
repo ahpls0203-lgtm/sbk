@@ -15,11 +15,11 @@ final class Pad extends View {
         phone=app.phone;
         density=getResources().getDisplayMetrics().density;
         slop=ViewConfiguration.get(app).getScaledTouchSlop();
-        setContentDescription("触控板");
+        setContentDescription("Mac 触控板，单指移动或点按，双指滚动或点按右键，双击后拖选");
         setClickable(true);
     }
     void cancelGesture() {
-        if(dragging) phone.pointer(Link.Action.UP,0,0);
+        if(dragging) phone.releasePointer();
         dragging=second=moving=two=scrolling=false;
         interrupted=true;
         lastTap=-1000;
@@ -29,7 +29,7 @@ final class Pad extends View {
         return phone.pointer(Link.Action.LEFT_CLICK,0,0);
     }
     @Override public boolean onTouchEvent(MotionEvent e) {
-        if(phone.mode!=Phone.Mode.PAD) return false;
+        if(!phone.canPoint()){cancelGesture();return false;}
         int action=e.getActionMasked();
         if(action==MotionEvent.ACTION_DOWN) interrupted=false;
         if(interrupted) return true;
@@ -47,7 +47,7 @@ final class Pad extends View {
                 moving=dragging=scrolling=two=false;
                 break;
             case MotionEvent.ACTION_POINTER_DOWN:
-                if(dragging) { dragging=false; phone.pointer(Link.Action.UP,0,0); }
+                if(dragging || two){cancelGesture();return true;}
                 two=true;
                 scrolling=moving || e.getPointerCount()>2;
                 sx=x=nx;sy=y=ny;
@@ -58,17 +58,18 @@ final class Pad extends View {
                 moving=true;
                 if(two) {
                     scrolling=true;
-                    phone.pointer(Link.Action.SCROLL,(nx-x)/density,(ny-y)/density);
+                    if(!phone.pointer(Link.Action.SCROLL,(nx-x)/density,(ny-y)/density)) cancelGesture();
                 } else {
                     if(second && !dragging) {
-                        if(!phone.pointer(Link.Action.DOWN,0,0)) return true;
+                        if(!phone.pointer(Link.Action.DOWN,0,0)){cancelGesture();return true;}
                         dragging=true;
                     }
-                    phone.pointer(Link.Action.MOVE,(nx-x)/density,(ny-y)/density);
+                    if(!phone.pointer(Link.Action.MOVE,(nx-x)/density,(ny-y)/density)) cancelGesture();
                 }
                 x=nx;y=ny;
                 break;
             case MotionEvent.ACTION_UP:
+                interrupted=true;
                 lastTap=-1000;
                 if(two){
                     if(!scrolling && e.getEventTime()-down<450) phone.pointer(Link.Action.RIGHT_CLICK,0,0);

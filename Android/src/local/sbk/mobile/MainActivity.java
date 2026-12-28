@@ -69,7 +69,10 @@ public class MainActivity extends Activity implements Phone.UI {
     private final Runnable reconnect=this::resumeConnection;
     private TextView statusText;
     private final Handler ui=new Handler(Looper.getMainLooper());
-    private Toast toast;
+    private TextView sheetHint;
+    private String lastNotice="";
+    private boolean deniedShown;
+    private String deferredIssue;
     private String waitingFor;
     private ClipImage image;
     private long imageUntil;
@@ -158,6 +161,7 @@ public class MainActivity extends Activity implements Phone.UI {
         retries=0;
         resumeConnection();
         home.post(this::pendingScan);
+        if(deferredIssue!=null){String issue=deferredIssue;deferredIssue=null;problem(issue);}
     }
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
@@ -205,12 +209,12 @@ public class MainActivity extends Activity implements Phone.UI {
         cancelImage("已取消图片传输");
         ui.removeCallbacksAndMessages(null);
         if (sheet!=null) sheet.dismiss();
-        if (toast!=null) toast.cancel();
         if(!Bubble.detach(this)) phone.close();
         super.onDestroy();
     }
     @Override public void onConfigurationChanged(Configuration next) {
         super.onConfigurationChanged(next);
+        home.resetTouch();
         refreshTheme();
         home.requestLayout();
     }
@@ -247,6 +251,7 @@ public class MainActivity extends Activity implements Phone.UI {
             ui.removeCallbacks(expireImage);
         }
         ui.removeCallbacks(reconnect);
+        if(phone.status!=Link.Status.READY) deniedShown=false;
         if(phone.status==Link.Status.READY){
             retries=0;
             if(!sticky && link instanceof Direct) enableResume(true);
@@ -272,11 +277,23 @@ public class MainActivity extends Activity implements Phone.UI {
         if(soundEnabled) cues.play(cue);
         home.feedback(cue);
     }
+    @Override public void stopGesture(){
+        home.stopPad();
+        if(deniedShown) return;
+        deniedShown=true;
+        problem("请在 Mac 的「连接手机」允许本次触控并检查输入位置");
+    }
+    void problem(String message){
+        if(!foreground){deferredIssue=message;return;}
+        if(sheet!=null && sheet.isShowing()) notice(message);
+        else {lastNotice=message;home.problem(message);}
+    }
     @Override public void notice(String message) {
+        lastNotice=message;
         if(!foreground) return;
-        if(toast!=null) toast.cancel();
-        toast=Toast.makeText(this,message,Toast.LENGTH_SHORT);
-        toast.show();
+        if(sheet!=null && sheet.isShowing() && sheetHint!=null){
+            sheetHint.setText(message);sheetHint.setVisibility(View.VISIBLE);
+        } else home.announceForAccessibility(message);
     }
     @Override public void requirePairing() { settings(); }
 
@@ -285,7 +302,7 @@ public class MainActivity extends Activity implements Phone.UI {
             case IDLE:
                 if(!foreground || !phone.available()) return;
                 KeyguardManager lock=getSystemService(KeyguardManager.class);
-                if(lock!=null && lock.isKeyguardLocked()) { notice("请解锁后再开始"); return; }
+                if(lock!=null && lock.isKeyguardLocked()) { problem("请解锁后再开始"); return; }
                 if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED) {
                     requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},11);
                     return;
@@ -293,7 +310,6 @@ public class MainActivity extends Activity implements Phone.UI {
                 phone.record();
                 break;
             case RECORDING: phone.end(Phone.End.ORIGINAL); break;
-            case PAD: phone.leavePad(); break;
             default: break;
         }
     }
@@ -301,11 +317,11 @@ public class MainActivity extends Activity implements Phone.UI {
         super.onRequestPermissionsResult(code,names,grants);
         if(code==12){
             scanAfterGrant=grants.length>0 && grants[0]==PackageManager.PERMISSION_GRANTED;
-            home.post(()->{if(scanAfterGrant) pendingScan(); else notice("未允许相机，可手动输入配对码");});
+            home.post(()->{if(scanAfterGrant) pendingScan(); else problem("未允许相机，可手动输入配对码");});
         }
-        if(code==15) home.post(()->notice(grants.length>0 && grants[0]==PackageManager.PERMISSION_GRANTED ?
+        if(code==15) home.post(()->problem(grants.length>0 && grants[0]==PackageManager.PERMISSION_GRANTED ?
                 "授权后请再次开启悬浮听写":"权限未开启，悬浮听写未启动"));
-        if(code==11) home.post(()->notice(grants.length>0 && grants[0]==PackageManager.PERMISSION_GRANTED ?
+        if(code==11) home.post(()->problem(grants.length>0 && grants[0]==PackageManager.PERMISSION_GRANTED ?
                 "麦克风已允许，请轻点开始":"未允许麦克风，未录音"));
     }
     @Override public boolean imageAllowed(){
@@ -317,7 +333,7 @@ public class MainActivity extends Activity implements Phone.UI {
     }
     private void sendImage(android.net.Uri uri){
         if(uri==null || !"content".equals(uri.getScheme()) || uri.getAuthority()==null){
-            notice("仅支持剪贴板中的单张本地图片");return;
+            problem("仅支持剪贴板中的单张本地图片");return;
         }
         imageUntil=SystemClock.elapsedRealtime()+12000;
         String id=phone.beginImage();
@@ -333,18 +349,18 @@ public class MainActivity extends Activity implements Phone.UI {
         }))) cancelImage("无法读取图片，请稍后再试");
     }
     void sendClipboard() {
-        if(link.voiceOnly()){ notice("远程仅支持听写，不读取剪贴板"); return; }
+        if(link.voiceOnly()){ problem("远程仅支持听写，不读取剪贴板"); return; }
         if(!foreground || phone.mode!=Phone.Mode.IDLE || !phone.available()) return;
         try {
             ClipData clip=getSystemService(ClipboardManager.class).getPrimaryClip();
-            if(clip==null || clip.getItemCount()!=1) { notice("仅可发送一条文字、链接或一张图片"); return; }
+            if(clip==null || clip.getItemCount()!=1) { problem("仅可发送一条文字、链接或一张图片"); return; }
             PersistableBundle extras=clip.getDescription().getExtras();
             if(extras!=null && extras.getBoolean("android.content.extra.IS_SENSITIVE",false)){
-                notice("已保护敏感剪贴内容"); return;
+                problem("已保护敏感剪贴内容"); return;
             }
             ClipData.Item item=clip.getItemAt(0);
             if(clip.getDescription().hasMimeType("image/*")){
-                if(item.getIntent()!=null){ notice("不支持此剪贴内容"); return; }
+                if(item.getIntent()!=null){ problem("不支持此剪贴内容"); return; }
                 sendImage(item.getUri());
                 return;
             }
@@ -353,9 +369,9 @@ public class MainActivity extends Activity implements Phone.UI {
                 String scheme=item.getUri().getScheme();
                 if("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme)) text=item.getUri().toString();
             }
-            if(text==null) { notice("仅可发送文字或链接"); return; }
+            if(text==null) { problem("仅可发送文字或链接"); return; }
             phone.clipboard(text.toString());
-        } catch(SecurityException ex) { notice("系统未允许访问剪贴板"); }
+        } catch(SecurityException ex) { problem("系统未允许访问剪贴板"); }
     }
     private void closeScan(){
         if(scanner!=null) scanner.close();
@@ -374,7 +390,7 @@ public class MainActivity extends Activity implements Phone.UI {
         scanner=new Scanner(this,dark(),value->{
             scanner=null;
             if(!foreground) return;
-            if(value==null) notice("无法打开相机，可手动输入配对码");
+            if(value==null) problem("无法打开相机，可手动输入配对码");
             else ((Direct)link).connect(value);
             settings();
         });
@@ -434,23 +450,59 @@ public class MainActivity extends Activity implements Phone.UI {
         parent.addView(line);
     }
     private void showSheet(String title,LinearLayout column){
-        ScrollView scroll=new ScrollView(this);
+        boolean main=pairing!=null;
+        ScrollView scroll=new ScrollView(this){
+            @Override protected void onMeasure(int w,int h){
+                int available=home.settingsHeight()-dp(8);
+                if(main && available>0) h=MeasureSpec.makeMeasureSpec(Math.min(available,
+                    MeasureSpec.getMode(h)==MeasureSpec.UNSPECIFIED?available:MeasureSpec.getSize(h)),MeasureSpec.AT_MOST);
+                super.onMeasure(w,h);
+            }
+        };
         scroll.addView(column);
-        int pad=dp(22);
+        int pad=dp(18);
         column.setPadding(pad,pad,pad,pad);
         TextView heading=text(title,21,false);
         heading.setTypeface(android.graphics.Typeface.create("sans-serif-medium",0));
         heading.setPadding(0,0,0,dp(10));
         column.addView(heading,0);
+        sheetHint=text("",13,true);
+        sheetHint.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        sheetHint.setVisibility(View.GONE);
+        sheetHint.setPadding(0,0,0,dp(8));
+        column.addView(sheetHint,1);
         sheet=new AlertDialog.Builder(this,dark()?android.R.style.Theme_Material_Dialog_Alert:
                 android.R.style.Theme_Material_Light_Dialog_Alert).setView(scroll).create();
         Window window=sheet.getWindow();
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         window.setBackgroundDrawable(surface(dark()?0xff0c2038:0xfff4f8ff,26));
-        window.setDimAmount(.24f);
+        window.setDimAmount(.16f);
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        window.setGravity(Gravity.TOP|Gravity.RIGHT);
+        window.setWindowAnimations(0);
+        // 保留模态窗口拦截面板外的触摸，滑动关闭或点背景均不会传给首页。
+        window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL);
         sheet.show();
-        window.setLayout(Math.min(dp(380),getResources().getDisplayMetrics().widthPixels-dp(36)),-2);
+        int margin=dp(14);
+        WindowManager.LayoutParams params=window.getAttributes();
+        params.x=margin;
+        params.y=dp(8);
+        params.width=Math.min(dp(380),getResources().getDisplayMetrics().widthPixels-margin*2);
+        window.setAttributes(params);
+        View surface=window.getDecorView();
+        View.OnLayoutChangeListener reposition=(v,l,t,r,b,ol,ot,or,ob)->{
+            if(window!=null && surface.isAttachedToWindow()){
+                window.setLayout(Math.min(dp(380),home.getWidth()-margin*2),-2);
+                scroll.requestLayout();
+            }
+        };
+        home.addOnLayoutChangeListener(reposition);
+        sheet.setOnDismissListener(d->home.removeOnLayoutChangeListener(reposition));
+        if(android.animation.ValueAnimator.areAnimatorsEnabled()){
+            surface.setPivotY(0);surface.setPivotX(params.width-dp(25));
+            surface.setScaleX(.94f);surface.setScaleY(.9f);surface.setAlpha(.16f);
+            surface.animate().scaleX(1).scaleY(1).alpha(1).setDuration(165).start();
+        }
     }
     private void manual(){
         sheet.dismiss(); pairing=null;
@@ -618,7 +670,7 @@ public class MainActivity extends Activity implements Phone.UI {
     void settings() {
         if(!foreground || isFinishing() || (sheet!=null && sheet.isShowing())) return;
         if(phone.mode==Phone.Mode.RECORDING || phone.busy()) { notice("请先结束本次听写"); return; }
-        if(phone.mode==Phone.Mode.PAD) phone.leavePad();
+        home.resetTouch();
         LinearLayout column=new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
         statusText=text("",15,true);
@@ -627,6 +679,18 @@ public class MainActivity extends Activity implements Phone.UI {
         pairing.setOrientation(LinearLayout.VERTICAL);
         column.addView(pairing);
         refreshPairing();
+        if(phone.mode==Phone.Mode.IDLE && !phone.recovery.isEmpty()){
+            for(int i=0;i<phone.draftCount();i++){
+                int index=i;
+                String hint=phone.draftReview(i).title;
+                String name=i==0?"恢复上次草稿":"恢复较早草稿 "+(i+1);
+                row(column,action(name,false,()->{sheet.dismiss();phone.recover(index);}));
+                if(!hint.isEmpty()) column.addView(text(hint,13,true));
+            }
+        }
+        if(!lastNotice.isEmpty()) column.addView(text(lastNotice,13,true));
+        if(phone.ready() && !link.voiceOnly())
+            column.addView(text("Mac 允许本次触控后，滑动首页移动指针，长按语音键下半部可滑选退格、复制或粘贴。",13,true));
         String[] labels={"跟随系统","浅色","深色"};
         TextView[] options=new TextView[labels.length];
         for(int i=0;i<labels.length;i++){
@@ -661,9 +725,6 @@ public class MainActivity extends Activity implements Phone.UI {
         TextView detail=text(blurred?"壁纸模糊随系统调整":"已使用柔和底色，系统未开启窗口模糊",13,true);
         detail.setPadding(0,0,0,dp(6));
         column.addView(detail);
-        if(!phone.recovery.isEmpty() && phone.mode==Phone.Mode.IDLE){
-            row(column,action("恢复上次草稿",false,()->{sheet.dismiss();phone.recover();}));
-        }
         row(column,action("完成",false,()->sheet.dismiss()));
         showSheet(APP_NAME+" 设置",column);
     }
