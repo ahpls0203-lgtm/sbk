@@ -1,0 +1,174 @@
+package local.sbk.mobile;
+
+import java.util.*;
+
+final class PhoneChecks implements Phone.UI, Capture, Link {
+    final Phone phone=new Phone(this,this,this);
+    final List<Action> actions=new ArrayList<>();
+    final List<Phone.Cue> feedback=new ArrayList<>();
+    Engine service=Engine.LOCAL;
+    Listener stream;
+    public Engine engine(){return service;}
+    public void feedback(Phone.Cue cue){feedback.add(cue);}
+    Status state=Status.UNPAIRED;
+    int starts, deliveries, polishes, pairing, finishes;
+    boolean active,visible;
+    int images,commits;
+    public boolean imageAllowed(){return visible;}
+    public boolean beginImage(String id){return true;}
+    public boolean image(String id,byte[] png){images++;return true;}
+    public boolean commitImage(String id){commits++;return true;}
+    String notice="",body="";
+    Source via;
+    public void attach(Events events){ events.status(state); }
+    public Status status(){ return state; }
+    public boolean start(String id){ return true; }
+    public boolean audio(String id,long seq,byte[] frame){ return active; }
+    public boolean finish(String id){ check(!active,"收尾前停采"); finishes++; return true; }
+    public void cancel(String id){}
+    public boolean polish(String id,String text){ polishes++; return true; }
+    public boolean send(String id,Source source,String text){ deliveries++;via=source;body=text;return true; }
+    public boolean pointer(Action action,float dx,float dy){ actions.add(action); return state==Status.READY; }
+    public void close(){}
+    public void update(){}
+    public void level(float v){}
+    public void notice(String text){ notice=text; }
+    public void requirePairing(){ pairing++; }
+    public boolean start(String id,Link link,Listener listener){ starts++; active=true; stream=listener; return true; }
+    public void stop(){ active=false; }
+    private void status(Status next){ state=next; phone.status(next); }
+    static void check(boolean value,String why){ if(!value)throw new AssertionError(why); }
+
+    void run(){
+        phone.attach();
+        phone.record(); phone.clipboard("不可送");
+        check(pairing==2 && starts==0 && deliveries==0,"未配对禁收音和投递");
+        status(Status.READY);
+        phone.record();
+        check(feedback.isEmpty(),"尚未收到音频不播开录声");
+        stream.level(0);stream.level(.5f);
+        check(feedback.equals(Collections.singletonList(Phone.Cue.LOCAL)),"本机首块只响一次");
+        String first=phone.pending;
+        phone.transcript(first,1,"原稿",false);
+        phone.end(Phone.End.ORIGINAL);
+        check(!active && deliveries==0,"等待尾句");
+        phone.transcript(first,2,"原稿结尾",true);
+        phone.transcript(first,3,"迟到",true);
+        check(deliveries==1 && via==Source.ORIGINAL && body.equals("原稿结尾") &&
+              phone.mode==Phone.Mode.SENDING && notice.isEmpty(),"排队不是完成");
+        phone.delivered(first,Result.VERIFIED);
+        check(phone.mode==Phone.Mode.SENDING,"错号回执");
+        phone.delivered(phone.pending,Result.UNKNOWN);
+        check(!notice.contains("已复制") && feedback.get(1)==Phone.Cue.CHECK,"旧版未知回执不宣称已复制");
+        check(phone.editing() && phone.text.equals("原稿结尾") && deliveries==1,"未知不重发");
+        check(phone.review==Phone.Review.CHECK,"未知稿件保留核对提示");
+        phone.cancel();phone.recover();
+        check(phone.text.equals("原稿结尾") && phone.review.uncertain,"未完成原稿恢复");
+        phone.cancel();
+        phone.record();
+        String second=phone.pending;
+        phone.end(Phone.End.EDIT);
+        phone.transcript(second,2,"原文",true);
+        check(phone.review==Phone.Review.NONE,"新稿清除核对提示");
+        phone.edit("人工编辑");
+        phone.transcript(second,3,"迟到",true);
+        check(phone.text.equals("人工编辑") && deliveries==1,"编辑不被迟到结果覆盖");
+        phone.confirm(); phone.confirm();
+        check(via==Source.EDITED && deliveries==2,"只确认一次");
+        phone.delivered(phone.pending,Result.MAC_CLIPBOARD);
+        check(notice.contains("剪贴板") && !notice.contains("已核验"),"Mac 板独立回执");
+        phone.record(); phone.end(Phone.End.POLISH);
+        phone.transcript(phone.pending,1,"嗯，核对",true);
+        String job=phone.pending;
+        phone.refined(job,"核对。"); phone.edit("核对完毕。"); phone.refined(job,"迟到");
+        check(phone.mode==Phone.Mode.PREVIEW && phone.text.equals("核对完毕。") &&
+              polishes==1 && deliveries==2,"预览可编辑且未确认不发");
+        phone.confirm();
+        check(via==Source.REFINED && deliveries==3 && body.equals("核对完毕。"),"预览后的人工稿");
+        phone.delivered(phone.pending,Result.VERIFIED);
+        phone.clipboard("https://example.org");
+        check(deliveries==4 && via==Source.CLIPBOARD && polishes==1 && body.equals("https://example.org"),"剪贴直送");
+        phone.delivered(phone.pending,Result.VERIFIED);
+        phone.record();phone.end(Phone.End.POLISH);phone.transcript(phone.pending,2,"这次原文",true);
+        phone.failed(phone.pending);
+        check(phone.editing() && phone.text.equals("这次原文") && deliveries==4,"润色失败保稿");
+        phone.cancel();phone.record();
+        phone.transcript(phone.pending,1,"中断前",false);
+        status(Status.OFFLINE);status(Status.READY);
+        check(!active && phone.text.equals("中断前") && deliveries==4,"断线释放保稿重连不重投");
+        phone.cancel();phone.pad();
+        phone.pointer(Action.DOWN,0,0);phone.pointer(Action.MOVE,10,2);
+        status(Status.OFFLINE);
+        check(actions.get(actions.size()-1)==Action.RELEASE_ALL && phone.mode==Phone.Mode.IDLE,"触控板断线释放");
+        status(Status.READY);phone.record();phone.background();
+        check(!active && deliveries==4 && finishes==4,"切后台不录音不擅送");
+        check(phone.beginImage()==null,"失焦拒绝单图");
+        visible=true;
+        String photo=phone.beginImage();
+        phone.background();phone.image(photo,new byte[]{1});
+        check(images==0 && phone.mode==Phone.Mode.IDLE,"离开前台后拒绝迟到读取");
+        photo=phone.beginImage();
+        phone.image(photo,new byte[]{1});visible=false;phone.imageReady(photo);
+        check(images==1 && commits==0 && phone.mode==Phone.Mode.IDLE,"失焦时不得确认留板");
+        visible=true;
+        photo=phone.beginImage();phone.image(photo,new byte[]{1});
+        status(Status.OFFLINE);status(Status.READY);phone.imageReady(photo);
+        check(commits==0 && phone.mode==Phone.Mode.IDLE,"恢复连接不重投单图");
+        photo=phone.beginImage();phone.image(photo,new byte[]{1});
+        phone.imageReady(photo);phone.imageReady(photo);phone.delivered(photo,Result.NEW_COPY);
+        check(commits==1 && notice.contains("新复制") && deliveries==4 && polishes==2,"仅确认一次，不走文字投递或模型");
+        photo=phone.beginImage();phone.delivered(photo,Result.MAC_CLIPBOARD);
+        check(!notice.contains("已留在"),"未确认时不认可提前成功回执");
+        photo=phone.beginImage();phone.image(photo,new byte[]{1});phone.imageReady(photo);
+        phone.delivered(photo,Result.MAC_CLIPBOARD);
+        check(commits==2 && notice.contains("请按 ⌘V"),"单图只允许手动粘贴");
+        service=Engine.CLOUD;
+        int sent=deliveries;
+        for(String mark:new String[]{"MAC_CLIPBOARD","NEW_COPY","MAC_DRAFT","未知标签"}){
+            phone.record();
+            stream.level(.2f);
+            check(feedback.get(feedback.size()-1)==Phone.Cue.START,"千问开录声");
+            phone.end(Phone.End.ORIGINAL);
+            phone.transcript(phone.pending,1,"新稿",true);
+            String ticket=phone.pending;
+            phone.delivered(ticket,Result.UNKNOWN,mark);
+            phone.delivered(ticket,Result.VERIFIED);
+            check(phone.review.uncertain && (phone.review==Phone.Review.BACKUP)==mark.equals("MAC_CLIPBOARD"),
+                    "未确认的同稿持续提示，只有确实留板才标已复制");
+            check(phone.editing() && deliveries==++sent && notice.contains("⌘V")==mark.equals("MAC_CLIPBOARD")
+                    && notice.contains("新复制")==mark.equals("NEW_COPY") && notice.contains("Mac 菜单")==mark.equals("MAC_DRAFT")
+                    && !notice.contains("未知标签"),"备板与暂存归属准确，不重投、不回显");
+            phone.cancel();
+        }
+        phone.record();phone.end(Phone.End.ORIGINAL);phone.transcript(phone.pending,1,"确认阶段断线",true);
+        status(Status.OFFLINE);status(Status.READY);
+        check(phone.review==Phone.Review.CHECK && phone.editing() && deliveries==sent+1,"发送中断，重连保留核对提示");
+        phone.edit("手动调整");
+        check(phone.review.uncertain && deliveries==sent+1,"同稿编辑不清提示也不自动发送");
+        phone.confirm();phone.delivered(phone.pending,Result.REFUSED,"MAC_DRAFT");
+        check(phone.review==Phone.Review.REFUSED && deliveries==sent+2,"手动确认后拒写与未核对分开");
+        phone.edit("");phone.cancel();phone.recover();
+        check(phone.mode==Phone.Mode.IDLE && phone.review==Phone.Review.NONE,"清稿不恢复旧警示");
+        phone.record();phone.transcript(phone.pending,1,"未发",false);phone.failed(phone.pending);
+        check(phone.review==Phone.Review.UNSENT && deliveries==sent+2,"未发送稿单独标注");
+        phone.close();
+        Motion flow=new Motion();
+        flow.audio(.6f,1000);flow.update("甲",1000);
+        float phase=flow.frame(1100);
+        for(int i=2000;i<=6100;i+=100){
+            flow.audio(.5f,i);flow.update("甲。",i);flow.frame(i);
+        }
+        check(flow.waiting(6100) && flow.frame(6200)==phase,"重复不推动，持续有声无字等待");
+        check(flow.frame(8000)==phase && flow.breathe(8000)!=flow.breathe(9000),"静音原位呼吸");
+        flow.update("甲乙",8100);
+        float late=flow.frame(8150);
+        check(late!=phase && flow.energy>0,"停顿后迟到字点亮");
+        flow.update("甲",8550);flow.update("甲乙！",8680);
+        check(flow.frame(8700)==late && flow.energy==0,"回退和补标点不续转");
+        flow.update("甲乙丙",8900);
+        check(flow.frame(8950,true)==late && flow.energy==0 && Motion.offset(35)>8 &&
+              Motion.offset(105)<-5 && Motion.offset(350)==0,"减动静止与短震归位");
+        System.out.println("PASS 未配对保护、终稿与回执、迟到事件、手工编辑、润色预览、剪贴直送、断线与后台释放、声波流光");
+    }
+    public static void main(String[] args){ new PhoneChecks().run(); }
+}

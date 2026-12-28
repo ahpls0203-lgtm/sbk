@@ -1,0 +1,114 @@
+import Foundation
+import Security
+import CryptoKit
+import Network
+
+extension Data {
+    var wire64: String {
+        base64EncodedString().replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "=", with: "")
+    }
+    init?(wire64 input: String) {
+        let raw = input.replacingOccurrences(of: "_", with: "/").replacingOccurrences(of: "-", with: "+")
+        self.init(base64Encoded: raw + String(repeating: "=", count: (4 - raw.utf8.count%4)%4))
+        guard wire64 == input else { return nil }
+    }
+    static func randomBytes(_ count: Int) throws -> Data {
+        var bytes = [UInt8](repeating: 0, count: count)
+        guard SecRandomCopyBytes(kSecRandomDefault, count, &bytes) == errSecSuccess else { throw Notice("随机源不可用") }
+        return Data(bytes)
+    }
+}
+
+// 对等端固定完整自签证书。私钥和已批准的手机公钥只保存在声笔单独的钥匙串条目。
+struct PeerIdentity: Codable {
+    private let secret: Data
+    private let certificate: Data
+    var approved: Data?
+    var pin: Data { Data(SHA256.hash(data: certificate)) }
+
+    init() throws {
+        let key = P256.Signing.PrivateKey()
+        secret = key.rawRepresentation
+        // 仅封装本机生成的 X.509 字段，签名、密钥生成和 TLS 交给系统框架。
+        func der(_ tag: UInt8, _ value: Data) -> Data {
+            let n = value.count
+            if n < 128 { return Data([tag, UInt8(n)]) + value }
+            if n < 256 { return Data([tag, 0x81, UInt8(n)]) + value }
+            return Data([tag, 0x82, UInt8(n >> 8), UInt8(n & 255)]) + value
+        }
+        let oid = Data([0x30,0x0a,0x06,0x08,0x2a,0x86,0x48,0xce,0x3d,0x04,0x03,0x02])
+        let cn = Data([0x06,0x03,0x55,0x04,0x03]) + der(0x0c, Data("VoicePen".utf8))
+        let name = der(0x30, der(0x31, der(0x30, cn)))
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyMMddHHmmss'Z'"
+        func utc(_ difference: TimeInterval) -> Data {
+            der(0x17, Data(formatter.string(from: Date(timeIntervalSinceNow: difference)).utf8))
+        }
+        let validity = der(0x30, utc(-3600) + utc(10*365*86400))
+        let serial = try der(2, Data([1]) + Data.randomBytes(15))
+        let tbs = der(0x30, serial + oid + name + validity + name + key.publicKey.derRepresentation)
+        let signature = try key.signature(for: tbs).derRepresentation
+        certificate = der(0x30, tbs + oid + der(3, Data([0]) + signature))
+    }
+    func parameters() throws -> NWParameters {
+        let bytes = try P256.Signing.PrivateKey(rawRepresentation: secret).x963Representation
+        let attributes = [kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+                          kSecAttrKeyClass as String: kSecAttrKeyClassPrivate]
+        guard let key = SecKeyCreateWithData(bytes as CFData, attributes as CFDictionary, nil),
+              let cert = SecCertificateCreateWithData(nil, certificate as CFData),
+              let identity = SecIdentityCreate(nil, cert, key),
+              let local = sec_identity_create(identity) else { throw Notice("无法建立本机身份") }
+        let tls = NWProtocolTLS.Options()
+        sec_protocol_options_set_local_identity(tls.securityProtocolOptions, local)
+        sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv13)
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        return NWParameters(tls: tls, tcp: tcp)
+    }
+    func verifies(_ point: Data, _ signature: Data, challenge: Data) -> Bool {
+        guard let key = try? P256.Signing.PublicKey(x963Representation: point),
+              let proof = try? P256.Signing.ECDSASignature(derRepresentation: signature) else { return false }
+        return key.isValidSignature(proof, for: Data("sbk1-client".utf8) + pin + challenge)
+    }
+    private static var query: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "local.sbk.VoicePen.phone",
+         kSecAttrAccount as String: "direct"]
+    }
+    static func load() throws -> PeerIdentity {
+        VaultLane.lock.lock()
+        defer { VaultLane.lock.unlock() }
+        var request = query
+        request[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        let code = SecItemCopyMatching(request as CFDictionary, &result)
+        if code == errSecItemNotFound {
+            let fresh = try PeerIdentity()
+            try fresh.save()
+            return fresh
+        }
+        guard code == errSecSuccess, let data = result as? Data else { throw Notice("请允许声笔访问手机配对身份") }
+        return try JSONDecoder().decode(Self.self, from: data)
+    }
+    func save() throws {
+        VaultLane.lock.lock()
+        defer { VaultLane.lock.unlock() }
+        var request = Self.query
+        let value = [kSecValueData as String: try JSONEncoder().encode(self)]
+        var code = SecItemUpdate(request as CFDictionary, value as CFDictionary)
+        if code == errSecItemNotFound {
+            request.merge(value) { _,new in new }
+            request[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            code = SecItemAdd(request as CFDictionary, nil)
+        }
+        guard code == errSecSuccess else { throw Notice("无法保存手机配对身份") }
+    }
+    static func revoke() throws {
+        VaultLane.lock.lock()
+        defer { VaultLane.lock.unlock() }
+        let code = SecItemDelete(query as CFDictionary)
+        guard code == errSecSuccess || code == errSecItemNotFound else { throw Notice("未能移除配对身份，请重试") }
+    }
+}

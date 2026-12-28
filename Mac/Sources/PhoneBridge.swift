@@ -1,0 +1,282 @@
+import AVFoundation
+
+// 手机不决定落点与模型，只提交音频、显式选择和待写正文。所有副作用由 Mac 本地决定。
+@MainActor
+final class PhoneBridge {
+    var available: () -> Bool = { false }
+    var model: () async throws -> Bailian? = { nil }
+    var board: () -> Int = { 0 }
+    var imageBoard: () -> Int? = { nil }
+    var putImage: (PhoneImage,Int) -> Outcome = { _,_ in .protected }
+    private var imageVersion: Int?
+    private var imageBytes = Data()
+    private var image: PhoneImage?
+    var deliver: (String,Int,Bool) async -> Outcome = { _,_,_ in .stored }
+    var pointer: (String,Double,Double) -> Bool = { _,_,_ in false }
+    var release: () -> Void = {}
+    var report: (String,Draft?) -> Void = { _,_ in }
+    var usage: (String,Double) -> Void = { _,_ in }
+    private weak var server: DirectServer?
+    private var used = Set<UUID>()
+    private var current: String?
+    private var task: Task<Void,Never>?
+    private var audio: PCM.Continuation?
+    private var next = 0
+    private var samples = 0
+    private var draining = false
+    private var latest = ""
+    private var original = ""
+    private var version: Int?
+    private var sequence = 0
+    private var idle: Task<Void,Never>?
+    private var writing = false
+    var active: Bool { current != nil }
+
+    func bind(_ server: DirectServer) {
+        self.server = server
+        server.onFrame = { [weak self] frame in self?.handle(frame) == true }
+        server.onDisconnect = { [weak self] in self?.disconnect() }
+    }
+    private func clear() {
+        current = nil
+        imageVersion = nil
+        imageBytes = Data()
+        image = nil
+        idle?.cancel()
+        idle = nil
+        task?.cancel()
+        task = nil
+        audio?.finish(throwing: CancellationError())
+        audio = nil
+        writing = false
+        draining = false
+        latest = ""
+    }
+    func disconnect() {
+        release()
+        let partial = latest.isEmpty ? nil : Draft(latest, partial:true)
+        let unknown = writing
+        let busy = active
+        clear()
+        original = ""
+        version = nil
+        if busy { report(unknown ? "手机断开 · 写入结果未核验，不重试" : "手机断开 · 本次已中止",partial) }
+    }
+    private func failed(_ id: String, reason:String? = nil) {
+        if id == current {
+            let partial = latest.isEmpty ? nil : Draft(latest, partial:true)
+            clear()
+            report(reason ?? "手机处理未完成 · 未写入",partial)
+        }
+        server?.send("fail " + id)
+    }
+    private func timeout(_ id: String, _ seconds: Int) {
+        idle?.cancel()
+        idle = Task { [weak self] in
+            try? await Task.sleep(for:.seconds(seconds))
+            if !Task.isCancelled, self?.current == id { self?.failed(id) }
+        }
+    }
+    private func handle(_ frame: PhoneFrame) -> Bool {
+        let f = frame.fields, body = frame.body
+        if f.count == 4, f[0] == "pad", body.isEmpty {
+            guard ["MOVE","LEFT_CLICK","RIGHT_CLICK","DOWN","UP","SCROLL","BACKSPACE","COPY","PASTE","RELEASE_ALL"].contains(f[1]),
+                  let x = Double(f[2]), let y = Double(f[3]), x.isFinite, y.isFinite,
+                  abs(x)<=4096, abs(y)<=4096 else { return false }
+            if f[1] == "RELEASE_ALL" { release(); return true }
+            if active || !available() || !pointer(f[1],x,y) { release(); server?.send("denied") }
+            return true
+        }
+        guard f.count >= 2, let uuid = UUID(uuidString:f[1]) else { return false }
+        let id = f[1]
+        if f[0] == "cancel", f.count == 2, body.isEmpty {
+            if id == current, !writing { clear(); report("手机已取消",nil) }
+            return true
+        }
+        if ["image","image-check","image-commit"].contains(f[0]) {
+            if id != current { return used.contains(uuid) }
+            return imageFrame(id,f,body)
+        }
+        if f[0] == "audio" || f[0] == "finish" {
+            if id != current { return used.contains(uuid) }
+            guard f.count == 3, let sink = audio, !draining, Int(f[2]) == next,
+                  available() else { return false }
+            if f[0] == "finish" {
+                guard body.isEmpty else { return false }
+                guard samples > 0 else { failed(id); return true }
+                draining = true
+                sink.finish()
+                timeout(id,25)
+            } else {
+                guard (2...1280).contains(body.count), body.count%2 == 0,
+                      let block = AVAudioPCMBuffer(pcmFormat:Resampler.format, frameCapacity:UInt32(body.count/2)),
+                      let channel = block.int16ChannelData?[0] else { return false }
+                block.frameLength = block.frameCapacity
+                body.copyBytes(to:UnsafeMutableRawBufferPointer(start:channel,count:body.count))
+                guard case .enqueued = sink.yield(block) else { failed(id); return true }
+                next += 1
+                samples += body.count/2
+                if next%10 == 1 { timeout(id,6) }
+            }
+            return true
+        }
+        guard used.count < 16384, used.insert(uuid).inserted else { return false }
+        guard current == nil, available() else { failed(id); return true }
+        release()
+        current = id
+        if f[0] == "image-begin", f.count == 2, body.isEmpty {
+            guard let initial = imageBoard() else { refuseImage(id); return true }
+            imageVersion = initial
+            next = 0
+            timeout(id,15)
+            return true
+        }
+        if f[0] == "start", f.count == 2, body.isEmpty {
+            start(id)
+            return true
+        }
+        guard let text = String(data:body, encoding:.utf8), !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+              !text.unicodeScalars.contains(where: { $0.value < 32 && ![9,10,13].contains($0.value) })
+              else { failed(id); return true }
+        if f[0] == "polish", f.count == 2 {
+            guard text.utf8.elementsEqual(original.utf8) else { failed(id); return true }
+            polish(id,text)
+        } else if f[0] == "send", f.count == 3, ["ORIGINAL","EDITED","REFINED","CLIPBOARD"].contains(f[2]) {
+            if f[2] == "ORIGINAL", !text.utf8.elementsEqual(original.utf8) { failed(id); return true }
+            write(id,text,clipboard:f[2] == "CLIPBOARD")
+        } else { return false }
+        return true
+    }
+
+    private func refuseImage(_ id:String) {
+        clear()
+        server?.send("receipt "+id+" REFUSED")
+    }
+    private func imageFrame(_ id:String,_ fields:[String],_ body:Data) -> Bool {
+        guard let expected = imageVersion, available() else { refuseImage(id); return true }
+        if fields[0] == "image-commit" {
+            guard fields.count==2, body.isEmpty, let image else { return false }
+            let result = putImage(image,expected)
+            clear()
+            let status:String
+            switch result {
+            case .copied: status = "MAC_CLIPBOARD"
+            case .newerCopy: status = "NEW_COPY"
+            case .uncertain: status = "UNKNOWN"
+            default: status = "REFUSED"
+            }
+            report(result == .copied ? "图片已留板 · 请按 ⌘V" :
+                    result == .newerCopy ? "已保留新复制，图片未写入" : "图片留板未确认",nil)
+            server?.send("receipt "+id+" "+status)
+            return true
+        }
+        guard !draining, fields.count==3, Int(fields[2])==next else { return false }
+        if fields[0]=="image" {
+            guard (1...65536).contains(body.count), next < 64,
+                  body.count <= PhoneImage.limit-imageBytes.count else { refuseImage(id); return true }
+            imageBytes.append(body)
+            next += 1
+            return true
+        }
+        guard body.isEmpty, next>0 else { return false }
+        draining = true
+        let bytes = imageBytes
+        imageBytes = Data()
+        task = Task { [self] in
+            let decoded = await Task.detached(priority:.userInitiated) { PhoneImage(bytes) }.value
+            guard !Task.isCancelled, current==id else { return }
+            guard let decoded else { refuseImage(id); return }
+            image = decoded
+            server?.send("image-ready "+id)
+        }
+        return true
+    }
+
+    private func authorizedModel(_ id:String) async throws -> Bailian? {
+        do {
+            let client = try await model()
+            guard current == id, !Task.isCancelled, available() else { throw CancellationError() }
+            return client
+        } catch {
+            if current == id { failed(id,reason:(error as? Notice)?.message) }
+            throw error
+        }
+    }
+    private func start(_ id: String) {
+        next = 0
+        sequence = 0
+        samples = 0
+        version = board()
+        original = ""
+        let pipe = PCM.makeStream(bufferingPolicy:.bufferingOldest(250))
+        audio = pipe.continuation
+        report("手机听写中",nil)
+        timeout(id,6)
+        task = Task { [self] in
+            do {
+                try Task.checkCancellation()
+                let update: Update = { [weak self] value in
+                    guard let self, self.current == id, self.latest != value else { return }
+                    self.latest = value
+                    self.sequence += 1
+                    self.server?.send("part \(id) \(self.sequence)",body:Data(value.utf8))
+                }
+                let value: String
+                if let cloud = try await authorizedModel(id) { value = try await cloud.recognize(pipe.stream, update:update) }
+                else { value = try await LocalSpeech.recognize(pipe.stream, update:update) }
+                guard id == current else { return }
+                guard draining, !value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { failed(id); return }
+                original = value
+                usage(value,Double(samples)/16000)
+                clear()
+                report("已回传手机 · 待确认",Draft(value))
+                server?.send("final \(id) \(sequence+1)",body:Data(value.utf8))
+            } catch { if id == current { failed(id) } }
+        }
+    }
+    private func polish(_ id: String,_ text: String) {
+        timeout(id,25)
+        task = Task { [self] in
+            do {
+                try Task.checkCancellation()
+                let value: String
+                if let cloud = try await authorizedModel(id) { value = try await cloud.polish(text) }
+                else { value = try Refine.local(text) }
+                guard current == id else { return }
+                clear()
+                report(value==text ? "手机稿已检查，无需改动" : "已回传手机预览",nil)
+                server?.send("polished \(id)",body:Data(value.utf8))
+            } catch { if current == id { failed(id) } }
+        }
+    }
+    private func write(_ id: String,_ text: String,clipboard: Bool) {
+        let expected = clipboard ? board() : (version ?? board())
+        var draft = Draft(clipboard || original.isEmpty ? text : original)
+        draft.text = text
+        report("手机成稿 · 核验写入",draft)
+        task = Task { [self] in
+            guard current == id else { return }
+            guard available() else { failed(id); return }
+            writing = true
+            let result = await deliver(text,expected,clipboard)
+            guard current == id else { return }
+            let (receipt,detail) = Self.receipt(result)
+            clear()
+            if !clipboard { original = ""; version = nil }
+            report(result.explanation,nil)
+            server?.send("receipt \(id) \(receipt)",body:Data(detail.utf8))
+        }
+    }
+    // 三段头兼容旧手机，可选附体仅传固定的 Mac 暂存位置，不回传稿件。
+    static func receipt(_ result:Outcome) -> (String,String) {
+        switch result {
+        case .verified: return ("VERIFIED","")
+        case .copied: return ("MAC_CLIPBOARD","")
+        case .uncertain: return ("UNKNOWN","MAC_DRAFT")
+        case .uncertainCopied: return ("UNKNOWN","MAC_CLIPBOARD")
+        case .uncertainNewerCopy: return ("UNKNOWN","NEW_COPY")
+        case .newerCopy: return ("REFUSED","NEW_COPY")
+        case .stored, .protected: return ("REFUSED","MAC_DRAFT")
+        }
+    }
+}

@@ -1,0 +1,673 @@
+import AppKit
+import AVFoundation
+import Carbon
+
+@MainActor
+final class Session {
+    var now: Double { ProcessInfo.processInfo.systemUptime }
+    let hud = HUD()
+    let keys = Monitor()
+    let learning = Learning()
+    let access: CloudAccess
+    init(readKey: @escaping @Sendable () async throws -> String = { try KeyStore.load() }) {
+        access = CloudAccess(read:readKey)
+    }
+    var options = Options() {
+        didSet {
+            if options.cloud != oldValue.cloud || options.configured != oldValue.configured ||
+                options.workspace != oldValue.workspace { clearAccess() }
+        }
+    }
+    var allowed: () -> Bool = { false }
+    var remoteBusy: () -> Bool = { false }
+    var onChange: () -> Void = {}
+    var sound: (Cue?) -> Void = { _ in }
+    var onKeyHint: (String) -> Void = { _ in }
+    var message = "从菜单开始，或在设置中启用全局按键"
+    private(set) var listenerIssue: String?
+    // 只在内存保留状态文案。清除暂存稿或手机成稿替换它时，不再指向旧稿。
+    private(set) var lastReceipt: String?
+    private(set) var receiptStatus: String?
+    var draft: Draft? { didSet { if !running { lastReceipt = nil } } }
+    private var gesture = Gesture()
+    private var joining = Joining()
+    private var microphone: Microphone?
+    private var cloud: Bailian?
+    private var owner: UUID?
+    private var task: Task<Void, Never>?
+    private var polish: Task<Void, Never>?
+    private var timer: Timer?
+    private var start = 0.0
+    private var lastSample = 0.0
+    private var receivedAudio = false
+    private var lastListenerCheck = 0.0
+    private var listenerRetry:Task<Void,Never>?
+    private var monitored = false
+    private var stopped: Double?
+    private var latest = ""
+    private var boardVersion = 0
+    private var writing = false
+    private var interrupted = false
+    private var previous: Draft?
+    private var unlock: Task<Void,Never>?
+    private var waitingForStart = false
+    private var warming:Task<Void,Never>?
+    private var warmGeneration:UUID?
+    var preparing:Bool { warmGeneration == access.generation && warming != nil && !access.ready }
+    enum Boundary { case screen, sleep, user }
+    private var barriers = Set<Boundary>()
+    var blocked:Bool { !barriers.isEmpty }
+    var authorizing: Bool { unlock != nil }
+    var running: Bool { owner != nil || authorizing }
+    var recording: Bool { gesture.phase == .recording && owner != nil }
+    static func clock(_ duration: Double) -> String {
+        let seconds = max(0, Int(duration))
+        if seconds >= 3600 { return String(format: "%d:%02d:%02d", seconds/3600, seconds/60%60, seconds%60) }
+        return String(format: "%02d:%02d", seconds/60, seconds%60)
+    }
+    var recordingClock: String { Self.clock((stopped ?? now) - start) }
+
+    var listeningHint: String {
+        listenerIssue ?? (keys.active ? "请到目标应用轻按\(options.key.label) 开始" : "全局按键已关闭，可从菜单开始")
+    }
+    var cloudHint:String? {
+        guard options.cloud else { return nil }
+        if !options.hasSavedKey { return "请在百炼页导入本版密钥" }
+        if !options.configured { return "请在百炼页勾选启用千问" }
+        if preparing { return "千问正在准备" }
+        return access.ready ? nil : (access.issue ?? "千问未就绪，请在百炼页重试")
+    }
+    // 意愿与实际状态分开。显式首次打开失败不算授权，原已开启的监听短暂失效不改偏好。
+    static func keepListening(requested:Bool,previous:Bool,explicit:Bool,active:Bool) -> Bool {
+        requested && (active || previous || !explicit)
+    }
+    private func stopRetry() {
+        listenerRetry?.cancel()
+        listenerRetry = nil
+    }
+    private func retryListener() {
+        guard options.listen, listenerRetry == nil, !blocked, allowed() else { return }
+        listenerRetry = Task { [weak self] in
+            defer { if !Task.isCancelled { self?.listenerRetry = nil } }
+            for pause in [180, 520, 1300] {
+                try? await Task.sleep(for:.milliseconds(pause))
+                guard !Task.isCancelled, let self, !self.blocked, self.options.listen, self.allowed() else { return }
+                if self.keys.start() {
+                    self.listenerIssue = self.keys.spaceIssue
+                    if !self.running { self.message = self.cloudHint ?? self.listeningHint }
+                    self.onChange()
+                    return
+                }
+            }
+        }
+    }
+    private var unavailable: String {
+        if !CGPreflightListenEventAccess() { return "全局按键未启用，请允许输入监控" }
+        return "全局按键暂不可用，请稍后重试"
+    }
+    func configure(_ value: Options, persist: Bool = false) {
+        guard !blocked, allowed(), !running else { return }
+        stopRetry()
+        let previous = options.listen
+        learning.stop()
+        if !value.listen || keys.key != value.key { keys.stop() }
+        gesture = Gesture()
+        options = value
+        keys.key = options.key
+        keys.deliver = { [weak self] event in self?.receive(event) }
+        keys.canTakeSpace = { [weak self] in
+            guard let self, self.recording, self.monitored, !self.blocked, self.allowed(),
+                  !IsSecureEventInputEnabled(), !(NSApp.isActive && NSApp.keyWindow != nil) else { return false }
+            return self.keys.filtering
+        }
+        let active = value.listen && keys.start()
+        options.listen = Self.keepListening(requested:value.listen,previous:previous,explicit:persist,active:active)
+        listenerIssue = value.listen && !active ? unavailable : keys.spaceIssue
+        guard allowed() else { keys.stop(); return }
+        if persist { options.save() }
+        if !active { retryListener() }
+        prewarm()
+        message = listenerIssue ?? cloudHint ?? listeningHint
+        onChange()
+    }
+    func changeListening(_ enabled: Bool) -> (Bool,String) {
+        guard !blocked, !running, !remoteBusy(), allowed() else { return (keys.active,"请先结束听写或关闭演示") }
+        var next = options
+        next.listen = enabled
+        configure(next,persist:true)
+        return (keys.active,listeningHint)
+    }
+    func checkListener() {
+        guard !blocked, options.listen, allowed() else { return }
+        if keys.active && Monitor.permitted {
+            // 辅助功能被撤销时立即退回只听按键；新授权只在空闲时升级，避免打断录音。
+            guard keys.filtering != AXIsProcessTrusted(), !running || keys.filtering else { return }
+            if keys.start() {
+                listenerIssue = keys.spaceIssue
+                perform(gesture.chord())
+                if !running { message = cloudHint ?? listeningHint }
+                onChange()
+                return
+            }
+        }
+        keys.stop()
+        listenerIssue = unavailable
+        if !running { message = listeningHint; gesture = Gesture() }
+        if authorizing { cancel() }
+        else if running && monitored && !writing { fail("按键监控已停，听写中断") }
+        else { onChange() }
+        retryListener()
+    }
+    func focusChanged() {
+        if waitingForStart { cancel() }
+        if options.listen { checkListener() }
+    }
+    private func needsTarget() -> Bool {
+        guard NSApp.isActive && NSApp.keyWindow != nil else { return false }
+        gesture = Gesture()
+        message = cloudHint ?? (options.listen ? listeningHint : "请切到目标应用，再从菜单开始")
+        onKeyHint(message)
+        onChange()
+        return true
+    }
+    func receive(_ event: Signal) {
+        guard !blocked, allowed() else { return }
+        if authorizing {
+            if event == .escape || event == .interrupted || (waitingForStart && (event == .chord || event == .down)) { cancel() }
+            if event == .interrupted { checkListener() }
+            return
+        }
+        if event == .interrupted {
+            checkListener()
+            if options.listen && keys.active && !writing {
+                if running { fail("按键监控曾中断，听写已停止") } else { gesture = Gesture() }
+                message = "按键监控已恢复，请重新开始"
+                onChange()
+            }
+            return
+        }
+        guard !writing else { return }
+        if !running && NSApp.isActive && NSApp.keyWindow != nil {
+            if event == .down { _ = needsTarget() } else { gesture = Gesture() }
+            return
+        }
+        switch event {
+        case .escape: cancel(); return
+        case .interrupted: return
+        case .down: perform(gesture.down(now))
+        case .up: perform(gesture.up(now))
+        case .space: perform(gesture.space())
+        case .chord: perform(gesture.chord())
+        }
+    }
+    func stop(polished: Bool) { perform(gesture.stopFromMenu(polish: polished)) }
+    private func perform(_ actions: [Action]) {
+        for action in actions {
+            switch action {
+            case .start: begin()
+            case .pause:
+                microphone?.pause()
+                stopped = now
+                hud.show("收尾中", now: now)
+            case .resume:
+                interrupted = true
+                if let stopped { start += max(0, now-stopped) }
+                stopped = nil
+                lastSample = now
+                microphone?.resume()
+                message = "组合键已放行，收音曾短暂停顿"
+                hud.show("已续录 · 中间有停顿", now: now)
+                let id = owner
+                Task {
+                    try? await Task.sleep(for: .seconds(1))
+                    if id == owner, recording { hud.show(nil, now: now) }
+                }
+            case .drain:
+                microphone?.finish()
+                message = "正在收齐尾句"
+            case .raw, .polish: joining.polish = action == .polish; resolve()
+            case .cancel: cancel()
+            }
+        }
+        if !actions.isEmpty { onChange() }
+    }
+    private func tick() {
+        // 若录音时系统直接撤销监听，及时停采，不等到再次点菜单。
+        if monitored && now - lastListenerCheck >= 0.2 {
+            lastListenerCheck = now
+            checkListener()
+            if !running { return }
+        }
+        perform(gesture.expire(now))
+        if !running || writing { return }
+        if recording && now - lastSample > 5 { fail("未收到音频，请检查输入设备") }
+        if let stopped, now - stopped > 25, joining.finalText == nil { fail("尾句超时，未写入") }
+        if IsSecureEventInputEnabled() { fail("检测到安全输入，听写已停止") }
+    }
+
+    private func clearAccess() {
+        warming?.cancel()
+        warming = nil
+        warmGeneration = nil
+        access.invalidate()
+    }
+    // 锁屏、睡眠和切换用户可能重叠，只有最后一个阻断原因解除时才能重建待命状态。
+    func setBlocked(_ reason:Boundary, _ active:Bool) {
+        if active {
+            guard barriers.insert(reason).inserted else { return }
+            sound(nil)
+            stopRetry()
+            clearAccess()
+            keys.stop()
+            learning.stop()
+            if authorizing { cancel() }
+            if writing { finish(Outcome.uncertain.explanation) }
+            else if running { fail("系统会话已暂停，听写已停止") }
+            gesture = Gesture()
+            hud.close()
+            onChange()
+        } else if barriers.remove(reason) != nil && !blocked && allowed() {
+            configure(options)
+        }
+    }
+
+    // 不在按键回调内访问钥匙串。只对系统暂不可用做有限退避，拒绝、缺失和损坏不轮询。
+    func prewarm() {
+        guard !blocked, allowed(), options.cloud, options.configured, !access.ready,
+              !preparing, !access.pendingRead, access.issue == nil else { return }
+        let stamp = access.generation
+        warmGeneration = stamp
+        warming = Task { [self] in
+            defer {
+                if warmGeneration == stamp {
+                    warming = nil
+                    if stamp == access.generation, !blocked, allowed() {
+                        message = listenerIssue ?? cloudHint ?? listeningHint
+                        onChange()
+                    }
+                }
+            }
+            for delay in [0, 160, 360, 1100] {
+                if delay != 0 { try? await Task.sleep(for:.milliseconds(delay)) }
+                guard !Task.isCancelled, stamp == access.generation, !blocked, allowed(), !access.ready else { return }
+                do { try await access.unlock(); return }
+                catch VaultIssue.unavailable { continue }
+                catch { return }
+            }
+        }
+    }
+    // 右 Option、菜单开始与手机都只取内存，绝不在这些路径请求系统授权。
+    func configuredCloud() throws -> Bailian {
+        guard !blocked, allowed() else { throw CancellationError() }
+        if let cloudHint { throw Notice(cloudHint) }
+        guard options.cloud, options.configured, !Task.isCancelled else { throw CancellationError() }
+        let key = try access.key()
+        return try Bailian(workspace:options.workspace,key:key,hints:options.hints) { [weak self] amount in
+            guard self?.allowed() == true else { return }
+            self?.options.usage.charge(amount)
+            self?.options.save()
+        }
+    }
+    func begin() {
+        guard !blocked, !running, allowed(), !needsTarget() else { return }
+        if remoteBusy() { gesture.reset(now:now); message = "正在处理手机听写"; onChange(); return }
+        learning.stop()
+        if preparing { waitForFirstTap(); return }
+        do {
+            let client = options.cloud ? try configuredCloud() : nil
+            try checkInput()
+            record(client)
+        } catch { notStarted(error.localizedDescription) }
+    }
+    private static func sameFocus(_ first:AnyObject?, _ second:AnyObject?) -> Bool {
+        guard let first, let second else { return first == nil && second == nil }
+        return CFEqual(first,second)
+    }
+    // 只有本次明确按键可短等预热。预热结束本身没有任何启动采集的权限。
+    private func waitForFirstTap() {
+        let deadline = now + Gesture.holdLimit
+        let front:pid_t? = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let focus = FocusTarget.current()?.focusID
+        let stamp = access.generation
+        waitingForStart = true
+        let fromListener = keys.active
+        unlock = Task { [self] in
+            while preparing && now < deadline && !Task.isCancelled {
+                try? await Task.sleep(for:.milliseconds(12))
+            }
+            guard !Task.isCancelled, !blocked, allowed() else { return }
+            unlock = nil
+            waitingForStart = false
+            guard now < deadline, stamp == access.generation, access.ready else {
+                notStarted(access.issue ?? "准备超时，请稍后再按")
+                return
+            }
+            do {
+                try checkInput()
+                guard !fromListener || (keys.active && Monitor.permitted),
+                      let front, front == NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                      Self.sameFocus(focus,FocusTarget.current()?.focusID), !remoteBusy(),
+                      !(NSApp.isActive && NSApp.keyWindow != nil), now < deadline else {
+                    notStarted("未开始，请回目标处再按")
+                    return
+                }
+                record(try configuredCloud())
+            } catch { notStarted(error.localizedDescription) }
+        }
+        message = "千问正在准备 · 尚未录音"
+        onChange()
+    }
+    private func checkInput() throws {
+        guard !IsSecureEventInputEnabled(), FocusTarget.current()?.sensitive != true else { throw Notice("安全输入中，无法听写") }
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            throw Notice("请在设置中允许麦克风")
+        }
+    }
+    private func notStarted(_ status:String,ready:Bool = false) {
+        unlock = nil
+        gesture.reset(now:now)
+        message = status.replacingOccurrences(of:"\n",with:" · ")
+        hud.begin(now)
+        hud.end(status,now:now,symbol:ready ? .ready : .failed)
+        if !ready, options.soundsOn { sound(.failed) }
+        onChange()
+    }
+    // 异常后的手动重试也只允许静默读取，重试完成不会开录。
+    func unlockCloud(start:Bool) {
+        if start { begin(); return }
+        guard !blocked, !running, !preparing, !remoteBusy(), allowed(), options.cloud, options.configured, !access.ready else { return }
+        message = "正在检查千问 · 尚未录音"
+        unlock = Task { [self] in
+            defer { if !Task.isCancelled { unlock = nil } }
+            do {
+                try Task.checkCancellation()
+                guard allowed(), options.cloud, options.configured else { return }
+                try await access.unlock()
+                guard !Task.isCancelled, allowed(), access.ready else { return }
+                if options.listen { checkListener() }
+                guard !Task.isCancelled else { return }
+                notStarted("千问已解锁\n请回到目标处开始",ready:true)
+            } catch {
+                guard !Task.isCancelled, allowed() else { return }
+                notStarted(access.issue ?? "未就绪，请在百炼页重试")
+            }
+        }
+        onChange()
+    }
+    private func record(_ client:Bailian?) {
+        sound(nil)
+        guard !blocked, allowed(), !running, !remoteBusy() else { return }
+        monitored = keys.active
+        cloud = client
+        let id = UUID()
+        owner = id
+        previous = draft
+        joining = Joining()
+        latest = ""
+        start = now
+        lastSample = now
+        receivedAudio = false
+        stopped = nil
+        interrupted = false
+        boardVersion = NSPasteboard.general.changeCount
+        let source = Microphone()
+        source.onLevel = { [weak self] level in
+            Task { @MainActor in
+                guard let self, self.owner == id else { return }
+                if !self.receivedAudio, self.recording, self.options.soundsOn {
+                    self.sound(self.options.cloud ? .start : .local)
+                }
+                self.receivedAudio = true
+                self.lastSample = self.now
+                self.hud.volume(level, now: self.now)
+            }
+        }
+        microphone = source
+        gesture.begin()
+        hud.begin(now,animate:true)
+        message = "\(options.service) · 听写中"
+        startTimer()
+        source.start(deviceID: options.device)
+        let update: Update = { [weak self] text in
+            guard let self, self.owner == id else { return }
+            self.latest = text
+            self.hud.update(text, now: self.now)
+        }
+        task = Task { [cloud] in
+            do {
+                guard owner == id, !Task.isCancelled, allowed() else { return }
+                let output: String
+                if let cloud { output = try await cloud.recognize(source.stream, update: update) }
+                else { output = try await LocalSpeech.recognize(source.stream, update: update) }
+                guard owner == id else { return }
+                guard stopped != nil else { fail("识别提前结束，未写入"); return }
+                joining.finalText = output
+                resolve()
+            } catch {
+                guard owner == id else { return }
+                fail((error as? Notice)?.message ?? "转写中断，请检查服务和网络",network:error is URLError)
+            }
+        }
+        onChange()
+    }
+    private func startTimer() {
+        timer?.invalidate()
+        let timer = Timer(timeInterval: 1.0/30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+    private func resolve() {
+        guard allowed(), let id = owner, let (raw, requested) = joining.take() else { return }
+        draft = Draft(raw)
+        options.usage.add(text: raw, duration: (stopped ?? now) - start)
+        options.save()
+        polish = Task { [self, cloud] in
+            guard owner == id, !Task.isCancelled, allowed() else { return }
+            var issue = PolishFailure.other
+            if requested { hud.show(options.localRefine ? "本机整理中" : "千问润色中", now:now) }
+            let result = await submit(raw, requested: requested) {
+                if let cloud { return try await cloud.polish(raw) }
+                guard !options.cloud else { throw PolishFailure.other }
+                return try Refine.local(raw)
+            } deliver: { text in
+                writing = true
+                hud.show("核验写入", now: now)
+                return await write(text,id:id,boardVersion:boardVersion,learn:true)
+            } failure: { issue = $0 }
+            guard owner == id else { return }
+            guard let result else {
+                finish(issue.summary,hint:issue.hint,attention:issue != .cancelled,
+                       symbol:issue == .cancelled ? .cancelled : issue == .network ? .network : .failed)
+                return
+            }
+            let title = receipt(result, requested: requested) + (interrupted ? " · 曾暂停收音" : "")
+            let extra = title.dropFirst(result.explanation.count)
+            finish(title, verified: result == .verified, summary:Self.deliverySummary(result) + extra,
+                   hint:Self.deliveryHint(result),attention:result != .verified,symbol:Self.mark(result))
+        }
+    }
+
+    func write(_ text:String,id:UUID,boardVersion:Int,learn:Bool) async -> Outcome {
+        guard !blocked, allowed(), !Task.isCancelled else { return .protected }
+        learning.stop()
+        let final = text
+        let watcher: (FocusTarget, NSRange, Int) -> Void = { [weak self] target, range, total in
+            guard let self, self.allowed() else { return }
+            self.learning.watch(target, range: range, total: total, text: final) { [weak self] first, second in
+                guard let self, self.allowed(), self.options.learning else { return }
+                do {
+                    try Term.record(first, second, in: final, id: id, list: &self.options.terms)
+                    self.options.save()
+                    self.onChange()
+                } catch { return }
+            }
+        }
+        return await Delivery.live(text, boardVersion: boardVersion, permitted: allowed,
+                                   observe: learn && options.learning ? watcher : nil)
+    }
+
+    func receipt(_ result: Outcome, requested: Bool) -> String {
+        let method = requested && options.cloud && options.localRefine ? " · 本机整理" : ""
+        if requested, let draft, draft.text.utf8.elementsEqual(draft.original.utf8) {
+            return result.explanation + method + " · 已检查，无需改动"
+        }
+        return result.explanation + method
+    }
+    static func deliverySummary(_ result: Outcome) -> String {
+        deliveryHint(result).replacingOccurrences(of:"\n",with:" · ")
+    }
+    static func mark(_ result: Outcome) -> HUDMark {
+        switch result {
+        case .verified: return .verified
+        case .copied: return .copied
+        case .uncertain, .uncertainCopied, .uncertainNewerCopy: return .check
+        case .protected: return .secure
+        case .newerCopy, .stored: return .stored
+        }
+    }
+    static func deliveryHint(_ result: Outcome) -> String {
+        switch result {
+        case .verified: return result.explanation
+        case .copied: return "已复制 · 按 ⌘V 粘贴"
+        case .uncertain: return "写入未核验，稿件在菜单\n先检查目标，勿重复粘贴"
+        case .uncertainCopied: return "写入未确认，已复制\n先看目标，缺字再按 ⌘V"
+        case .uncertainNewerCopy: return "写入未核验，保留新复制\n先检查目标，勿重复粘贴"
+        case .stored: return "未写入，已暂存\n请从菜单重新复制"
+        case .protected: return "安全输入中，未写入\n换个位置，从菜单复制"
+        case .newerCopy: return "已识别，保留新剪贴板\n未写入，可从菜单复制"
+        }
+    }
+    func remember(_ status: String, summary: String? = nil) {
+        lastReceipt = summary ?? status
+        receiptStatus = status
+    }
+
+    // 只有实际完成检查的稿件才可投递，失败或空白时不调用写入途径。
+    func submit(_ raw: String, requested: Bool, polish: () async throws -> String,
+                deliver: (String) async -> Outcome, failure: (PolishFailure) -> Void = { _ in }) async -> Outcome? {
+        var text = raw
+        do {
+            try Task.checkCancellation()
+            if requested {
+                if options.cloud && options.localRefine {
+                    do { text = try Refine.local(raw) }
+                    catch { throw PolishFailure.protection }
+                } else {
+                    text = try await polish()
+                }
+                guard !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { throw PolishFailure.other }
+            }
+            try Task.checkCancellation()
+        } catch {
+            failure(Task.isCancelled ? .cancelled : .classify(error))
+            return nil
+        }
+        guard draft?.original == raw else { return nil }
+        draft?.text = text
+        return await deliver(text)
+    }
+
+    func cancel() {
+        if let unlock {
+            unlock.cancel()
+            self.unlock = nil
+            waitingForStart = false
+            gesture.reset(now:now)
+            message = listenerIssue ?? "已取消，未开始听写"
+            onChange()
+            return
+        }
+        if writing { return }
+        if !running { gesture.reset(now: now); return }
+        if options.cloud, polish != nil, joining.polish == true {
+            let issue = PolishFailure.cancelled
+            finish(issue.summary,hint:issue.hint,symbol:.cancelled)
+            return
+        }
+        draft = previous
+        finish("已取消，未写入",symbol:.cancelled)
+    }
+    private func fail(_ reason: String,network:Bool = false) {
+        let partial = joining.finalText == nil && !latest.isEmpty
+        if partial { draft = Draft(latest, partial: true) }
+        if let final = joining.finalText, !joining.dispatched { draft = Draft(final) }
+        let status = reason == "未识别到文字" ?
+            (receivedAudio ? "已收到音频，未识别到文字" : "未收到音频，请检查输入设备") : reason
+        finish(status,summary:partial ? status + " · 可从菜单复制片段" : nil,attention:partial || joining.finalText != nil,
+               symbol:network ? .network : .failed)
+    }
+    private func finish(_ status: String, verified: Bool = false, summary: String? = nil, hint: String? = nil,
+                        attention: Bool = false, symbol:HUDMark? = nil) {
+        owner = nil
+        previous = nil
+        timer?.invalidate()
+        timer = nil
+        microphone?.finish()
+        microphone = nil
+        task?.cancel()
+        task = nil
+        polish?.cancel()
+        polish = nil
+        cloud = nil
+        writing = false
+        latest = ""
+        joining = Joining()
+        gesture.reset(now: now)
+        message = status
+        remember(status,summary:summary)
+        hud.end(hint ?? status,verified:verified,now:now,attention:attention,symbol:symbol)
+        if let symbol, options.soundsOn, !blocked { sound(Cue(symbol)) }
+        onChange()
+    }
+    func copy(original: Bool) {
+        guard !blocked, allowed(), !running, !remoteBusy(), let draft else { return }
+        let result:Outcome
+        if IsSecureEventInputEnabled() || FocusTarget.current()?.sensitive == true {
+            result = .protected
+        } else {
+            let version = NSPasteboard.general.changeCount
+            guard allowed() else { return }
+            result = IsSecureEventInputEnabled() || FocusTarget.current()?.sensitive == true ? .protected :
+                Delivery.copy(original ? draft.original : draft.text, board: .general, expected: version)
+        }
+        // 只向用户回执本次手动复制，保留上次听写的核验状态。
+        let hint = Self.copyHint(result)
+        message = hint.replacingOccurrences(of:"\n",with:" · ")
+        hud.begin(now)
+        hud.end(hint,now:now,symbol:Self.mark(result))
+        onChange()
+    }
+    static func copyHint(_ result:Outcome) -> String {
+        switch result {
+        case .copied: return "已复制到 Mac 剪贴板\n按 ⌘V（Command + V）"
+        case .protected: return "安全输入中，未复制\n切换目标后再试"
+        case .newerCopy: return "剪贴板已更新\n保留了新复制的内容"
+        default: return "剪贴板写入失败\n请从菜单再试"
+        }
+    }
+    func pauseForConflict() -> [Draft] {
+        var kept = [Draft]()
+        if running, let final = joining.finalText, !joining.dispatched, !final.isEmpty {
+            kept.append(Draft(final))
+        } else if running, joining.finalText == nil, !latest.isEmpty {
+            kept.append(Draft(latest,partial:true))
+        }
+        for item in [draft,previous].compactMap({$0}) where !kept.contains(where:{ $0.text == item.text && $0.original == item.original }) {
+            kept.append(item)
+        }
+        shutdown()
+        return kept
+    }
+    func shutdown() {
+        sound(nil)
+        stopRetry()
+        clearAccess()
+        if authorizing { cancel() }
+        keys.stop()
+        learning.stop()
+        if running { finish("听写已停止") }
+        hud.close()
+    }
+}
