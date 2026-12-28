@@ -57,6 +57,28 @@ struct Options: Codable {
 
 final class Flipped: NSView { override var isFlipped: Bool { true } }
 
+// 只切换设置页的品牌图，应用主图仍由系统从包内读取。
+private final class SettingsIcon: NSImageView {
+    private static func load(_ name: String) -> NSImage? {
+        Bundle.main.url(forResource: name, withExtension: "icns").flatMap { NSImage(contentsOf: $0) }
+    }
+    private static let light = load("VoicePen")
+    private static let dark = load("VoicePenDark")
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        refresh()
+    }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refresh()
+    }
+    private func refresh() {
+        let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        image = (isDark ? Self.dark : nil) ?? Self.light ?? NSApp.applicationIconImage
+    }
+}
+
 @MainActor
 final class SettingsPane: NSObject, NSWindowDelegate {
     private let preview: Bool
@@ -104,19 +126,18 @@ final class SettingsPane: NSObject, NSWindowDelegate {
         original = options
         self.preview = preview
         super.init()
-        let icon = NSImageView()
-        icon.image = NSImage(named: "VoicePen") ?? NSApp.applicationIconImage
+        let icon = SettingsIcon(frame: .zero)
         icon.imageScaling = .scaleProportionallyUpOrDown
         put(icon, in: content, 21, 13, 46, 46)
-        let heading = NSTextField(labelWithString: "声笔")
-        heading.font = .systemFont(ofSize: 21, weight: .semibold)
-        put(heading, in: content, 74, 22, 138, 31)
+        let heading = NSTextField(labelWithString: InstanceGate.displayName)
+        heading.font = .systemFont(ofSize: 19, weight: .semibold)
+        put(heading, in: content, 74, 23, 151, 30)
         tabs.target = self
         tabs.action = #selector(tab)
         tabs.segmentStyle = .rounded
         tabs.selectedSegment = 0
         for i in 0..<3 { tabs.setWidth(65, forSegment: i) }
-        put(tabs, in: content, 222, 20, 224, 34)
+        put(tabs, in: content, 230, 20, 216, 34)
         let sample = NSButton(title: "试用合成短句", target: self, action: #selector(sampleTapped))
         sample.image = NSImage(systemSymbolName: "play.fill", accessibilityDescription: nil)
         sample.imagePosition = .imageLeading
@@ -366,7 +387,7 @@ final class SettingsPane: NSObject, NSWindowDelegate {
         if window == nil {
             let panel = NSWindow(contentRect: content.bounds, styleMask: [.titled, .closable],
                                  backing: .buffered, defer: false)
-            panel.title = "声笔设置"
+            panel.title = InstanceGate.displayName + " 设置"
             panel.delegate = self
             panel.contentView = content
             panel.isReleasedWhenClosed = false

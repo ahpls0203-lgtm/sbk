@@ -20,7 +20,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
     private var isolated: Bool { mode == .demo }
     private var live: Bool { mode == .normal && !terminating && conflict == nil && gate.check() }
     private var interactive: Bool { live && !demoOpen && !session.blocked }
-    private var name: String { "声笔 " + InstanceGate.version }
+    private var name: String { InstanceGate.displayName + " " + InstanceGate.version }
     private var restoreListener = false
     private var closingDemo = false
     private var terminating = false
@@ -208,7 +208,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
             add(gate.conflict ?? "未获得独占权限")
             add("查看冲突与保留稿…",#selector(showConflict))
             menu.addItem(.separator())
-            add("退出本份声笔",#selector(quit),key:"q")
+            add("退出本份 " + InstanceGate.displayName,#selector(quit),key:"q")
             return
         }
         if !isolated {
@@ -225,6 +225,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
                 add(draft.partial ? "复制中断前的片段" : "重新复制上次成稿",#selector(copyDraft),enabled:idle)
                 menu.items.last?.image = NSImage(systemSymbolName:"doc.on.doc",accessibilityDescription:nil)
                 if draft.original != draft.text { add("复制上次识别原文",#selector(copyOriginal),enabled:idle) }
+            }
+            if !demoOpen, !session.receipts.isEmpty {
+                let recent = NSMenu(title:"最近听写回执")
+                recent.autoenablesItems = false
+                for receipt in session.receipts {
+                    recent.addItem(withTitle:receipt.label,action:nil,keyEquivalent:"").isEnabled = false
+                }
+                let item = NSMenuItem(title:recent.title,action:nil,keyEquivalent:"")
+                item.submenu = recent
+                menu.addItem(item)
             }
             if !demoOpen, let issue = session.listenerIssue, issue != session.message { add(issue) }
             if configured.cloud && !configured.configured {
@@ -272,7 +282,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
         }
         add("本机合成短句演示", #selector(showDemo), enabled: !session.running && demo == nil && !phone.active)
         menu.addItem(.separator())
-        add("退出声笔", #selector(quit), key: "q")
+        add("退出 " + InstanceGate.displayName, #selector(quit), key: "q")
     }
     @objc private func showPhone() {
         guard interactive else { return }
@@ -488,9 +498,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
                     try await Check.all()
                 }
                 var events = 0
-                let input = try Sample.stream(paced: !check) { [weak self] level in
+                let input = try Sample.stream(paced: !check) { [weak self] levels in
                     Task { @MainActor in
-                        if !check, let self, self.conflict == nil { self.session.hud.volume(level, now: self.session.now) }
+                        if !check, let self, self.conflict == nil { self.session.hud.volume(levels, now:self.session.now) }
                     }
                 }
                 let audio = check ? try await Check.capture(input) : input

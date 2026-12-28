@@ -20,6 +20,8 @@ enum LaunchMode: Equatable {
 // 所有新版共用同一用户目录下的锁。文件不删除，进程退出时内核释放锁。
 @MainActor
 final class InstanceGate {
+    // 显示名与旧版共用的进程标识、锁目录分开。
+    static let displayName = "言漾 VoxRipple"
     static let product = "local.sbk.VoicePen"
     static var version: String { Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "未知版本" }
     private let identifier: String
@@ -33,11 +35,11 @@ final class InstanceGate {
 
     func begin() -> Bool {
         guard Bundle.main.bundleIdentifier == Self.product, identifier == Self.product,
-              let home = getpwuid(getuid())?.pointee.pw_dir else { return block("无法确定当前用户的声笔目录") }
+              let home = getpwuid(getuid())?.pointee.pw_dir else { return block("无法确定当前用户的应用目录") }
         let directory = URL(fileURLWithPath:String(cString:home),isDirectory:true)
             .appendingPathComponent("Library/Application Support/" + identifier,isDirectory:true)
         do { try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700]) }
-        catch { return block("无法建立当前用户的声笔目录") }
+        catch { return block("无法建立当前用户的应用目录") }
         return acquire(directory.appendingPathComponent("instance.lock"))
     }
 
@@ -55,22 +57,22 @@ final class InstanceGate {
     }
     private func reason(_ others:[Peer]) -> String {
         let versions = others.map(\.version).sorted().joined(separator:"、")
-        return "已有声笔在运行" + (versions.isEmpty ? "（版本暂不可见）" : " · " + versions)
+        return "已有实例在运行" + (versions.isEmpty ? "（版本暂不可见）" : " · " + versions)
     }
     func acquire(_ file: URL) -> Bool {
         guard descriptor < 0, conflict == nil else { return false }
         let fd = open(file.path,O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW,0o600)
-        guard fd >= 0 else { return block("无法打开声笔实例锁") }
+        guard fd >= 0 else { return block("无法打开应用实例锁") }
         var metadata = stat()
         guard fstat(fd,&metadata)==0, (metadata.st_mode & S_IFMT)==S_IFREG,
               metadata.st_uid==getuid(), metadata.st_nlink==1 else {
             close(fd)
-            return block("声笔实例锁不可用")
+            return block("应用实例锁不可用")
         }
         guard flock(fd,LOCK_EX | LOCK_NB)==0 else {
             let busy = errno == EWOULDBLOCK
             close(fd)
-            return block(busy ? reason(peers()) : "无法独占声笔实例锁")
+            return block(busy ? reason(peers()) : "无法独占应用实例锁")
         }
         descriptor = fd
         // LSUIElement 不保证收到工作区启动通知。先装观察，再检查已在运行的旧应用。

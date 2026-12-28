@@ -233,10 +233,10 @@ struct Bailian: Sendable {
                     if let response { return response }
                     group.addTask {
                         try await Task.sleep(for: .seconds(18))
-                        throw Notice("千问尾句超时")
+                        throw Notice("千问尾句超时",kind:.connection)
                     }
                 }
-                throw Notice("千问连接已中断")
+                throw Notice("千问连接已中断",kind:.connection)
             }
         } onCancel: { socket.cancel() }
     }

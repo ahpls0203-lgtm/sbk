@@ -3,7 +3,7 @@ import AVFoundation
 import CoreAudio
 
 enum Cue: String, CaseIterable {
-    case start, local, verified, copied, check, failed, network, cancel
+    case start, local, verified, copied, check, stored, failed, network, cancel
     var label: String {
         switch self {
         case .start: return "千问开录"
@@ -11,20 +11,29 @@ enum Cue: String, CaseIterable {
         case .verified: return "已写入"
         case .copied: return "仅复制"
         case .check: return "待核对"
-        case .failed: return "暂存或失败"
+        case .stored: return "暂存或保护"
+        case .failed: return selectedFailure == nil ? "失败" : "失败 · 深潜"
         case .network: return "网络异常"
         case .cancel: return "取消"
         }
     }
-    var url: URL? { Bundle.main.url(forResource:rawValue,withExtension:"wav",subdirectory:"Tones") }
+    private var selectedFailure: URL? {
+        guard self == .failed else { return nil }
+        return Bundle.main.url(forResource:"B-深潜",withExtension:"wav",subdirectory:"Tones")
+    }
+    var url: URL? {
+        selectedFailure ?? Bundle.main.url(forResource:self == .stored ? Cue.failed.rawValue : rawValue,
+                                           withExtension:"wav",subdirectory:"Tones")
+    }
     init(_ symbol: HUDMark) {
         switch symbol {
         case .verified: self = .verified
         case .copied: self = .copied
-        case .check: self = .check
+        case .check, .review: self = .check
         case .network: self = .network
         case .cancelled: self = .cancel
-        default: self = .failed
+        case .failed: self = .failed
+        case .stored, .secure, .working, .waiting, .ready: self = .stored
         }
     }
 }

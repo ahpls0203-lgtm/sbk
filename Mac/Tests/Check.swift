@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import AudioToolbox
 
 @MainActor
 private final class Probe: WriteTarget {
@@ -85,10 +86,30 @@ enum Check {
         keys.begin()
         try require(keys.space() == [.pause,.drain,.polish] && keys.space().isEmpty &&
                     keys.down(9.3).isEmpty && keys.up(9.5).isEmpty && keys.expire(10).isEmpty, "空格只整理一次，不投原文或重开")
+        func enabled(_ key:String) -> Bool {
+            guard let value = Bundle.main.object(forInfoDictionaryKey:key) as? NSNumber else { return false }
+            return CFGetTypeID(value) == CFBooleanGetTypeID() && value.boolValue
+        }
+        let customOpening = enabled("VoicePenCustomOpening")
+        let water = enabled("VoicePenWaterCues")
         for cue in Cue.allCases {
             guard let url = cue.url else { throw Notice("缺少合成提示音") }
             let file = try AVAudioFile(forReading:url)
-            try require(file.fileFormat.sampleRate == 44100 && (5000...17000).contains(file.length), "短音可解码")
+            let opening = cue == .start || cue == .local
+            if (water && (opening || cue == .verified)) || (customOpening && opening) {
+                // 按磁盘原格式检查，不用解码后的浮点处理格式推断位深。
+                let format = file.fileFormat.streamDescription.pointee
+                let frames: AVAudioFramePosition = water ? (opening ? 18768 : 24000) : (cue == .start ? 10752 : 13728)
+                try require(format.mFormatID == kAudioFormatLinearPCM && format.mBitsPerChannel == 16 &&
+                            (format.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0 &&
+                            format.mSampleRate == 48000 && format.mChannelsPerFrame == 2 &&
+                            file.length == frames, (water ? "泉珠与汐鸣" : "H 开录") + "原声规格 · " + cue.rawValue)
+            } else if cue == .failed && url.lastPathComponent == "B-深潜.wav" {
+                try require(file.fileFormat.sampleRate == 48000 && file.fileFormat.channelCount == 2 &&
+                            file.length == 17808, "深潜原声规格")
+            } else {
+                try require(file.fileFormat.sampleRate == 44100 && (5000...17000).contains(file.length), "短音可解码")
+            }
         }
         try require((9...11).contains(HUD.shakeOffset(at:0.035)) && HUD.shakeOffset(at:0.105) < -6 &&
                     HUD.shakeOffset(at:0.35) == 0 && HUD.shakeOffset(at:1) == 0, "有稿未直写提示短震并归位")
@@ -109,18 +130,25 @@ enum Check {
         flow.tick(1.1)
         let moving = flow.phase
         flow.tick(1.7)
+        var voiceOnly = flow
         for i in 20...65 {
             let now = Double(i) / 10
             flow.volume(0.6, at: now)
             flow.transcript("湖。", at: now)
             flow.tick(now)
+            voiceOnly.volume(0.6,at:now)
+            voiceOnly.tick(now)
+            try require(flow.phase == voiceOnly.phase, "重复和标点不能在持续讲话的基础上额外加速")
         }
-        try require(moving != Flow().phase && flow.phase == moving && flow.waiting(at: 6.5), "重复与标点不推进，有声无字等待")
+        let waitingPhase = flow.phase
+        try require(moving != Flow().phase && waitingPhase != moving && flow.energy > 0 && flow.waiting(at:6.5),
+                    "持续讲话即使在等待文字也沿边行进")
         flow.tick(8)
-        try require(!flow.waiting(at: 8) && flow.phase == moving && flow.brightness(at: 8) != flow.brightness(at: 9), "静音原位呼吸")
+        try require(!flow.waiting(at:8) && flow.phase == waitingPhase && flow.energy == 0 &&
+                    flow.brightness(at:8) != flow.brightness(at:9), "静音原位呼吸")
         var brief = Flow(), sentence = Flow()
         brief.transcript("声",at:0)
-        sentence.transcript("声笔记录见闻",at:0)
+        sentence.transcript("声音记录见闻",at:0)
         for i in 1...12 {
             let time = Double(i)/30
             brief.volume(0.5,at:time); brief.tick(time)
@@ -130,7 +158,7 @@ enum Check {
         var late = Flow()
         late.volume(0.03,at:0)
         late.tick(1)
-        try require(late.phase == Flow().phase && late.energy == 0, "仅音量不走字")
+        try require(late.phase == Flow().phase && late.energy == 0, "过期的轻微底噪不启动流光")
         late.transcript("轻声",at:1.1)
         late.tick(1.14)
         try require(late.phase > Flow().phase && late.energy == 1 && late.level < 0.03, "轻声停顿后首次返字即前进")
@@ -200,18 +228,20 @@ enum Check {
             loud.volume(0.85, at: now); loud.tick(now)
         }
         let bars = loud.barHeights(count: 31)
-        try require(bars[15] > quiet.barHeights(count: 31)[15] &&
-                    bars[0] < bars[7] && bars[7] < bars[15] && bars.elementsEqual(bars.reversed()),
-                    "实际音量驱动，中心高两端低")
+        try require(bars[15] > quiet.barHeights(count:31)[15] && bars.allSatisfy { $0 == bars[15] },
+                    "相同短窗电平不生成固定锥形，轻重有别")
         var transient = Flow()
-        for i in 0...12 {
-            let now = Double(i)/25
-            transient.volume(i == 9 ? 0.95 : 0.08, at: now)
-            transient.tick(now)
-        }
+        transient.volume([0.08,0.95,0.08],at:0.024)
+        transient.volume([0.08,0.08],at:0.040)
+        transient.tick(0.045)
         let pulse = transient.barHeights(count:27)
         let reduced = transient.barHeights(count:27,reduceMotion:true)
-        try require(pulse[10] > pulse[13] && reduced[10] < reduced[13] && pulse.max()! < 32, "短音峰与减少动态下的平滑响应")
+        let peak = pulse.count-4
+        try require(pulse[peak] > pulse[peak+1] && pulse[peak] > pulse[3] && pulse[peak] > reduced[peak] &&
+                    pulse.max()! < 32, "两次刷新间的短峰只出现在原时间位置，减动时平滑响应")
+        transient.volume([0,0],at:0.056)
+        let shifted = transient.barHeights(count:27)
+        try require(shifted[peak-2] == pulse[peak] && shifted[peak] < pulse[peak], "跨块按真实短窗平移")
         let accessible = Capsule(accessibility:.init(reduceMotion:true,reduceTransparency:true,increaseContrast:true))
         accessible.refresh(flow:quiet,elapsed:0,now:1,message:nil,verified:false)
         let light = accessible.subviews.last?.alphaValue
@@ -226,7 +256,7 @@ enum Check {
                     capsule.subviews.contains { $0 !== glass && $0.frame == Capsule.pill && $0.wantsLayer },
                     "下一句恢复完整玻璃和独立波形层")
         try require(Session.clock(65.9) == "01:05" && Session.clock(3723) == "1:02:03", "菜单时长")
-        print("PASS 系统玻璃 · 居中声波 · 振幅与两侧衰减 · 减少动态 · 核验态 · 菜单时长")
+        print("PASS 系统玻璃 · 居中声波 · 连续短窗振幅 · 减少动态 · 核验态 · 菜单时长")
         let options = Options()
         try require(options.cloud && !options.listen && !options.learning && !options.shareHints &&
             !options.configured && options.key == .rightOption, "首次启动默认值")
@@ -878,12 +908,17 @@ enum Check {
         try require(box.state == .off && toggles.count == 3, "忙碌时不开监听")
         let saved = Session()
         for result:Outcome in [.copied,.uncertain,.uncertainCopied,.uncertainNewerCopy,.protected,.newerCopy,.stored,.verified] {
+            let confirmed = result == .verified
+            try require((Cue(Session.mark(result)) == .verified) == confirmed &&
+                        (PhoneBridge.receipt(result).0 == "VERIFIED") == confirmed, "仅核验写入可选成功音并回传成功")
             let summary = Session.deliverySummary(result)
             saved.remember(result.explanation,summary:summary)
             saved.message = "已保存"
             try require(saved.lastReceipt == summary && (summary.contains("已写入") == (result == .verified)),
                         "开关提示与真实投递回执分离")
         }
+        try require(Cue(.cancelled) == .cancel && Cue(.failed) == .failed && Cue(.network) == .network &&
+                    Cue(.secure) == .stored, "取消、失败、网络和保护各自选音")
         saved.draft = nil
         try require(saved.lastReceipt == nil, "清稿后不提示恢复旧内容")
         let unknown = Session.deliveryHint(.uncertain)

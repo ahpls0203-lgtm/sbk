@@ -4,6 +4,12 @@ import Carbon
 enum Outcome: Equatable {
     case verified, copied, protected, newerCopy, uncertain, stored
     case uncertainCopied, uncertainNewerCopy
+    var needsAttention: Bool {
+        switch self {
+        case .verified, .uncertain, .uncertainCopied, .uncertainNewerCopy: return false
+        case .copied, .protected, .newerCopy, .stored: return true
+        }
+    }
     var explanation: String {
         switch self {
         case .verified: return "已写入并读回核验"
@@ -12,7 +18,7 @@ enum Outcome: Equatable {
         case .newerCopy: return "保留了新剪贴板内容，稿件可重新复制"
         case .uncertain: return "写入未能核验，请检查目标，未重试"
         case .uncertainCopied: return "写入未确认，已复制，先看目标，缺字再按 ⌘V"
-        case .uncertainNewerCopy: return "写入未核验，保留了新复制，请先核对，勿重复粘贴"
+        case .uncertainNewerCopy: return "写入未确认，请先核对目标。已保留新复制，缺稿可从言漾 VoxRipple 菜单重新复制"
         case .stored: return "稿件已暂存，可从菜单重新复制"
         }
     }
@@ -40,18 +46,31 @@ struct Selection: Equatable {
     }
 }
 
+// 未读到值与读到了不同内容必须分开。全文首次匹配后，不能用后续相符抹掉已观察到的回滚。
+enum ReadProof {
+    case match, original, different, unavailable, lostTarget
+    static func compare(_ value:String?, expected:String, original:Selection) -> Self {
+        guard let value else { return .unavailable }
+        if value.utf8.elementsEqual(expected.utf8) { return .match }
+        return value.utf8.elementsEqual(original.text.utf8) ? .original : .different
+    }
+}
+
 @MainActor
 protocol WriteTarget {
     var sensitive: Bool { get }
     func selection() -> Selection?
     func insert(_ text: String, into original: Selection) -> Bool?
     func readBack() -> String?
-    func matches(_ expected:String, original:Selection, inserted:String) -> Bool
+    func proof(_ expected:String, original:Selection, inserted:String) -> ReadProof
 }
 
 extension WriteTarget {
+    func proof(_ expected:String, original:Selection, inserted:String) -> ReadProof {
+        ReadProof.compare(readBack(),expected:expected,original:original)
+    }
     func matches(_ expected:String, original:Selection, inserted:String) -> Bool {
-        readBack() == expected
+        proof(expected,original:original,inserted:inserted) == .match
     }
 }
 
@@ -275,14 +294,22 @@ struct FocusTarget: WriteTarget {
         }
     }
     func readBack() -> String? { Self.get(element, kAXValueAttribute) as? String }
-    func matches(_ expected:String, original:Selection, inserted:String) -> Bool {
-        guard permitted(), let focus = Self.current(), CFEqual(focus.element,element), !focus.sensitive,
-              let value = readBack() else { return false }
-        if value == expected { return true }
-        // 部分富文本把空段落的换行附在 AXValue 末尾。仅在字符计数、局部读回和光标均能独立印证时接受。
-        guard !original.text.hasSuffix("\n"), !expected.hasSuffix("\n"), value == expected + "\n",
-              range() == NSRange(location:original.range.location + inserted.utf16.count,length:0) else { return false }
-        return confirmsVirtualBreak(after:expected)
+    var sameFocus: Bool {
+        guard permitted(), !IsSecureEventInputEnabled(), let focus = Self.current(),
+              CFEqual(focus.element,element), !focus.sensitive,
+              Self.get(element,kAXFocusedAttribute) as? Bool != false else { return false }
+        return permitted() && !IsSecureEventInputEnabled()
+    }
+    func proof(_ expected:String, original:Selection, inserted:String) -> ReadProof {
+        guard sameFocus else { return .lostTarget }
+        let value = readBack()
+        var evidence = ReadProof.compare(value,expected:expected,original:original)
+        // 富文本的虚拟段尾必须另有字符计数、局部读回和光标共同印证，不裁剪实际换行。
+        if evidence == .different, let value, !original.text.hasSuffix("\n"), !expected.hasSuffix("\n"),
+           value.utf8.elementsEqual((expected+"\n").utf8),
+           range() == NSRange(location:original.range.location + inserted.utf16.count,length:0),
+           confirmsVirtualBreak(after:expected) { evidence = .match }
+        return sameFocus ? evidence : .lostTarget
     }
     private func confirmsVirtualBreak(after expected:String) -> Bool {
         let count = expected.utf16.count
@@ -300,6 +327,12 @@ struct FocusTarget: WriteTarget {
 
 @MainActor
 enum Delivery {
+    enum Stage: String {
+        case manual = "没有可写位置", protected = "保护中止", same = "原内容相同"
+        case pending = "未读到变更", unreadable = "读回暂不可用", lost = "无法确认原焦点"
+        case different = "内容不一致", rollback = "读回后内容变化"
+        case verified = "连续读回一致", recovered = "重新读取一致", afterUnknown = "写入回执不明后读回一致"
+    }
     static func copy(_ text: String, board: NSPasteboard, expected: Int?) -> Outcome {
         // 只比较版本，从不读旧剪贴板正文。仅在需要用户手动粘贴时写入。
         if let expected, board.changeCount != expected { return .newerCopy }
@@ -308,45 +341,70 @@ enum Delivery {
         guard board.setString(text, forType: .string) else { return .stored }
         return board.changeCount == version ? .copied : .newerCopy
     }
-    static func send(_ text: String, target: WriteTarget?, fallback: () -> Outcome) async -> Outcome {
-        guard !Task.isCancelled else { return .protected }
-        guard let target else { return fallback() }
-        guard !target.sensitive else { return .protected }
-        guard let first = target.selection() else { return fallback() }
-        guard !target.sensitive else { return .protected }
-        guard let selection = target.selection(), let expected = selection.replacing(with:text) else { return fallback() }
+    static func send(_ text: String, target: WriteTarget?, stage:(Stage) -> Void = { _ in },
+                     fallback: () -> Outcome) async -> Outcome {
+        func manual() -> Outcome { stage(.manual); return fallback() }
+        guard !Task.isCancelled else { stage(.protected); return .protected }
+        guard let target else { return manual() }
+        guard !target.sensitive else { stage(.protected); return .protected }
+        guard let first = target.selection() else { return manual() }
+        guard !target.sensitive else { stage(.protected); return .protected }
+        guard let selection = target.selection(), let expected = selection.replacing(with:text) else { return manual() }
         if first != selection {
             // 还没投递。只有同一份内容中移动了插入点，且新位置稳定，才跟随最后光标。
             guard first.range.length == 0, selection.range.length == 0,
                   first.text.utf8.elementsEqual(selection.text.utf8), !target.sensitive,
-                  target.selection() == selection else { return fallback() }
+                  target.selection() == selection else { return manual() }
         }
-        guard !Task.isCancelled, !target.sensitive else { return .protected }
-        guard expected != selection.text else { return .uncertain }
-        guard let accepted = target.insert(text, into: selection) else { return fallback() }
-        guard accepted else { return .uncertain }
+        guard !Task.isCancelled, !target.sensitive else { stage(.protected); return .protected }
+        guard expected != selection.text else { stage(.same); return .uncertain }
+        guard let accepted = target.insert(text, into: selection) else { return manual() }
+        // 从这里开始只读。即使 AX 写入调用超时，也只凭同一目标的实际内容裁决。
+        var last: Stage = .pending
         for delay in [0, 20, 60, 120, 200, 260] {
             if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
-            guard !Task.isCancelled, !target.sensitive else { return .uncertain }
-            if target.matches(expected,original:selection,inserted:text) {
-                // 等网页有机会回滚一次再核验，期间绝不重投。
-                try? await Task.sleep(for:.milliseconds(85))
-                guard !Task.isCancelled, !target.sensitive,
-                      target.matches(expected,original:selection,inserted:text) else { return .uncertain }
-                return .verified
+            guard !Task.isCancelled, !target.sensitive else { stage(.protected); return .uncertain }
+            switch target.proof(expected,original:selection,inserted:text) {
+            case .original: last = .pending
+            case .unavailable: last = .unreadable
+            // 首次匹配前编辑器可能仍在分段刷新。保留原来的等待窗，中间值永远不计为成功。
+            case .different: last = .different
+            case .lostTarget: stage(.lost); return .uncertain
+            case .match:
+                // 先给编辑器留出回滚时间。若短暂读不到值，恢复后仍要求两次相隔的完整匹配。
+                var previousMatch = true
+                for wait in [85,45,85,85] {
+                    try? await Task.sleep(for:.milliseconds(wait))
+                    guard !Task.isCancelled, !target.sensitive else { stage(.protected); return .uncertain }
+                    switch target.proof(expected,original:selection,inserted:text) {
+                    case .match:
+                        if previousMatch {
+                            stage(!accepted ? .afterUnknown : last == .unreadable ? .recovered : .verified)
+                            return .verified
+                        }
+                        previousMatch = true
+                    case .unavailable: previousMatch = false; last = .unreadable
+                    case .original, .different: stage(.rollback); return .uncertain
+                    case .lostTarget: stage(.lost); return .uncertain
+                    }
+                }
+                stage(.unreadable)
+                return .uncertain
             }
         }
+        stage(last)
         return .uncertain
     }
     // 写入和备板分开确认。不明时只备板一次，不重新取目标投递，也不返回普通粘贴提示。
-    static func withBackup(_ text:String, target:WriteTarget?, fallback: () -> Outcome) async -> Outcome {
+    static func withBackup(_ text:String, target:WriteTarget?, stage:(Stage) -> Void = { _ in },
+                           fallback: () -> Outcome) async -> Outcome {
         var used = false
         func backup() -> Outcome {
             guard !used, !Task.isCancelled, target?.sensitive != true else { return .protected }
             used = true
             return fallback()
         }
-        let result = await send(text,target:target,fallback:backup)
+        let result = await send(text,target:target,stage:stage,fallback:backup)
         guard result == .uncertain, !used else { return result }
         switch backup() {
         case .copied: return .uncertainCopied
@@ -355,6 +413,7 @@ enum Delivery {
         }
     }
     static func live(_ text: String, boardVersion: Int, permitted: @escaping () -> Bool = { true },
+                     stage:(Stage) -> Void = { _ in },
                      observe: ((FocusTarget, NSRange, Int) -> Void)? = nil) async -> Outcome {
         guard !Task.isCancelled, permitted(), !IsSecureEventInputEnabled() else { return .protected }
         var focus = FocusTarget.current()
@@ -363,13 +422,13 @@ enum Delivery {
         let manual = FocusTarget.terminal(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "") || focus?.terminal == true
         if manual { focus = nil }
         let original = observe == nil ? nil : focus?.selection()
-        let result = await withBackup(text, target: focus) {
+        let result = await withBackup(text, target:focus,stage:stage) {
             if IsSecureEventInputEnabled() || FocusTarget.current()?.sensitive == true ||
                !permitted() || Task.isCancelled { return .protected }
             return copy(text, board: .general, expected: boardVersion)
         }
         if result == .verified, let focus, let original, let expected = original.replacing(with: text),
-           !focus.sensitive, focus.readBack() == expected {
+           focus.sameFocus, focus.readBack() == expected, focus.sameFocus {
             observe?(focus, NSRange(location: original.range.location, length: text.utf16.count), expected.utf16.count)
         }
         return result

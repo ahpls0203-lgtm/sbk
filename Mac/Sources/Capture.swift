@@ -1,16 +1,32 @@
 import AVFoundation
-import Accelerate
 
-enum Meter {
-    static func level(_ block: AVAudioPCMBuffer) -> Double {
-        let n = Int(block.frameLength)
-        guard let samples = block.int16ChannelData?[0], n > 0 else { return 0 }
-        var floats = [Float](repeating: 0, count: n)
-        vDSP_vflt16(samples, 1, &floats, 1, vDSP_Length(n))
-        var rms: Float = 0
-        vDSP_rmsqv(floats, 1, &rms, vDSP_Length(n))
-        let db = 20 * log10(max(1, Double(rms)) / 32768)
+struct Meter {
+    private var frames = 0
+    private var sum = 0.0
+    private var peak = 0.0
+    private static func amplitude(_ value: Double) -> Double {
+        let db = 20 * log10(max(1,value) / 32768)
         return pow(min(1, max(0, (db + 54) / 53)), 1.8)
+    }
+    // 每 128 帧恰好 8 毫秒。残窗只保留累计能量、峰值和帧数，下一块接着算。
+    mutating func windows(_ block: AVAudioPCMBuffer) -> [Double] {
+        let count = Int(block.frameLength)
+        guard let samples = block.int16ChannelData?[0], count > 0 else { return [] }
+        var levels = [Double]()
+        levels.reserveCapacity((count + 127) / 128)
+        for index in 0..<count {
+            let value = Double(samples[index])
+            sum += value * value
+            peak = max(peak,abs(value))
+            frames += 1
+            guard frames == 128 else { continue }
+            let rms = sqrt(sum / Double(frames))
+            levels.append(0.72 * Self.amplitude(rms) + 0.28 * Self.amplitude(peak))
+            frames = 0
+            sum = 0
+            peak = 0
+        }
+        return levels
     }
 }
 
@@ -21,10 +37,10 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
     private let output = AVCaptureAudioDataOutput()
     private var accepting = false
     private var closed = false
-    private var lastAudio: Double = 0
     private let channel = PCM.makeStream(bufferingPolicy: .bufferingOldest(1200))
     var stream: PCM { channel.stream }
-    var onLevel: (@Sendable (Double) -> Void)?
+    private var meter = Meter()
+    var onWindows: (@Sendable ([Double],Double) -> Void)?
 
     static var devices: [AVCaptureDevice] {
         AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone, .external], mediaType: .audio,
@@ -53,7 +69,7 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
     }
     func pause() {
         // 采集队列先封口。设备停机在另一串行队列执行，避免阻塞全局键回调。
-        samples.sync { accepting = false }
+        samples.sync { accepting = false; meter = Meter() }
         hardware.async { self.session.stopRunning() }
     }
     func resume() {
@@ -96,10 +112,6 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
             fail("转写积压，声音不完整")
             return
         }
-        let now = ProcessInfo.processInfo.systemUptime
-        if now - lastAudio > 0.025 {
-            lastAudio = now
-            onLevel?(Meter.level(buffer))
-        }
+        onWindows?(meter.windows(buffer),ProcessInfo.processInfo.systemUptime)
     }
 }

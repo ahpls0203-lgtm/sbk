@@ -7,7 +7,7 @@ mkdir -p dist
 python3 - <<'PY'
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
-target = Path('dist/声笔-远程自管.zip')
+target = Path('dist/言漾 VoxRipple-远程自管.zip')
 allowed = ['README.md','prepare.py']
 with ZipFile(target,'w') as bundle:
     for name in allowed:
@@ -20,4 +20,4 @@ with ZipFile(target) as bundle:
     assert bundle.namelist() == allowed and bundle.testzip() is None
     assert all(bundle.read(name)==Path(name).read_bytes() for name in allowed)
 PY
-(cd dist && shasum -a 256 声笔-远程自管.zip > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+(cd dist && shasum -a 256 "言漾 VoxRipple-远程自管.zip" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)

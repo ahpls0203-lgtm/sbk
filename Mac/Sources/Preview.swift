@@ -61,13 +61,13 @@ enum Preview {
         let capsule = Capsule()
         canvas.addSubview(capsule)
         capsule.setFrameOrigin(NSMakePoint(canvas.bounds.midX-Capsule.size.width/2, canvas.bounds.midY-Capsule.size.height/2))
-        var recording = Flow(), stalled = Flow()
+        var recording = Flow(), stalled = Flow(), meter = Meter()
         var now = 0.0
         for try await block in try Sample.stream(paced: false) {
             now += Double(block.frameLength) / 16000
-            let level = Meter.level(block)
-            recording.volume(level, at: now)
-            stalled.volume(level, at: now)
+            let levels = meter.windows(block)
+            recording.volume(levels, at: now)
+            stalled.volume(levels, at: now)
             recording.transcript(String("今天是星期三我们一起去公园散步".prefix(Int(now * 4.4))), at: now)
             recording.tick(now)
             stalled.tick(now)
@@ -83,7 +83,7 @@ enum Preview {
         for (name, result) in [("已复制",Outcome.copied),("待核对",.uncertain),("待核对已备板",.uncertainCopied),("仅暂存",.stored),
                                ("待核对保留新复制",.uncertainNewerCopy),("敏感输入",.protected),("保留新复制",.newerCopy),("已核验",.verified)] {
             capsule.refresh(flow:recording,elapsed:now,now:now,message:Session.deliveryHint(result),
-                            verified:result == .verified,attention:result != .verified,symbol:Session.mark(result))
+                            verified:result == .verified,attention:result.needsAttention,symbol:Session.mark(result))
             try render(canvas,to:root.appendingPathComponent(name + ".png"))
             try render(canvas,to:root.appendingPathComponent(name + "-深色.png"),dark:true)
         }

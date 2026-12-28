@@ -91,7 +91,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
         if window == nil {
             let w = NSWindow(contentRect:NSMakeRect(0,0,398,466),styleMask:[.titled,.closable,.fullSizeContentView],
                              backing:.buffered,defer:false)
-            w.title = "连接手机"
+            w.title = InstanceGate.displayName + " · 连接手机"
             w.titleVisibility = .hidden
             w.titlebarAppearsTransparent = true
             w.isReleasedWhenClosed = false
@@ -239,7 +239,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
                 qr.imageScaling = .scaleProportionallyUpOrDown
                 put(qr,99,102,200,200)
             }
-            label(reveal ? "在手机上手动输入，请勿转发" : "手机三点菜单 → 扫描配对码",310,14,.medium)
+            label(reveal ? "在手机上手动输入，请勿转发" : "手机端 " + InstanceGate.displayName + " · 三点菜单 → 扫描配对码",310,14,.medium)
             label("90 秒内有效，仅可使用一次",336,12,.regular,.secondaryLabelColor)
             button(reveal ? "显示二维码" : "手动输入",72,362,124,#selector(manual))
             button("刷新配对码",203,362,124,#selector(renew))

@@ -61,7 +61,7 @@ public final class Bubble extends Service {
             PendingIntent close=PendingIntent.getService(this,0,new Intent(this,Bubble.class).setAction("close"),
                     PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
             Notification note=new Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.voicepen)
-                .setContentTitle("声笔悬浮键已开启").setContentText("轻点进入声笔，拖动调整位置")
+                .setContentTitle(MainActivity.APP_NAME+" · 悬浮键已开启").setContentText("轻点进入听写，拖动调整位置")
                 .setOngoing(true).addAction(new Notification.Action.Builder(null,"关闭",close).build()).build();
             startForeground(11,note);
             Display display=getSystemService(android.hardware.display.DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
@@ -78,7 +78,7 @@ public final class Bubble extends Service {
                     glass.mic(canvas,center,center,r*1.25f);
                 }
             };
-            bubble.setContentDescription("声笔悬浮语音键");
+            bubble.setContentDescription(MainActivity.APP_NAME+" 悬浮语音键");
             bubble.setSoundEffectsEnabled(false);
             bubble.setOnClickListener(v->{
                 if(appVisible || getSystemService(KeyguardManager.class).isKeyguardLocked()) return;
@@ -88,7 +88,7 @@ public final class Bubble extends Service {
                             Intent.FLAG_ACTIVITY_REORDER_TO_FRONT|Intent.FLAG_ACTIVITY_SINGLE_TOP));
                 } catch(RuntimeException ex) {
                     tapTime=-10000;
-                    Toast.makeText(this,"请从桌面打开声笔",Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this,"请从桌面打开"+MainActivity.APP_NAME,Toast.LENGTH_SHORT).show();
                 }
             });
             bubble.setOnTouchListener(this::touch);

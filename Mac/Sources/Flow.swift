@@ -13,19 +13,30 @@ struct Flow {
     private var pace = 0.0
     private var speed = 0.0
     private var previous = 0.0
-    private var sampled = -Double.infinity
     private var input = 0.0
+    private var pendingPeak = 0.0
     private var audioTime = -Double.infinity
+    private var gapWindows = 0
     var reflection: Double { pow(max(0,min(1,(level - 0.018)/0.82)),0.77) }
 
     mutating func volume(_ value: Double, at now: Double) {
-        guard !settled, value.isFinite else { return }
-        if value > 0.09 {
+        volume([value],at:now)
+    }
+    // 一个音频回调可跨过多次显示刷新。先保存全部短窗，渲染不再抽取每帧末值。
+    mutating func volume(_ values: [Double], at now: Double) {
+        guard !settled, now >= audioTime, !values.isEmpty else { return }
+        let batch = values.suffix(wave.count).map { $0.isFinite ? max(0,min(1,$0)) : 0 }
+        let peak = batch.max() ?? 0
+        if peak > 0.055 {
             if now - lastVoice > 0.65 { voiceSince = now }
             lastVoice = now
         }
-        input = max(0,min(1,value))
+        wave.removeFirst(batch.count)
+        wave.append(contentsOf:batch)
+        pendingPeak = max(pendingPeak,peak)
+        input = batch.last ?? 0
         audioTime = now
+        gapWindows = 0
     }
     mutating func transcript(_ text: String, at now: Double) {
         guard !settled else { return }
@@ -33,7 +44,7 @@ struct Flow {
         guard count > high else { return }
         let interval = lastText.isFinite ? min(1, max(0.16, now - lastText)) : 0.7
         let rate = min(12, Double(count - high) / interval)
-        pace = 0.38 + 0.06 * rate
+        pace = 0.30 + 0.055 * rate
         lastText = now
         high = count
     }
@@ -42,46 +53,65 @@ struct Flow {
         settled = true
         energy = 0
         level = 0
+        speed = 0
+        input = 0
+        pendingPeak = 0
+        wave = Array(repeating:0,count:wave.count)
+    }
+    // 组合键续录沿用原色段位置和已见字数，绝不重放暂停前的声音或返字。
+    func resuming(at now:Double) -> Flow {
+        var next = Flow()
+        next.phase = phase
+        next.high = high
+        next.previous = now
+        next.audioTime = now
+        return next
     }
     mutating func tick(_ now: Double) {
         guard !settled else { return }
         let dt = max(0, min(0.07, now - previous))
         previous = now
-        // 时间包络不随刷新率改变。按 120 Hz 插值历史，最外端取约 100 毫秒前的电平。
-        let target = now - audioTime <= 0.045 ? input : 0
-        let last = level
-        level += (target - level) * (1 - exp(-dt / (target > level ? 0.035 : 0.13)))
-        if now - sampled > 0.1 { sampled = now - dt }
-        while now - sampled >= 1.0 / 120 {
-            sampled += 1.0 / 120
-            let progress = max(0, 1 - (now - sampled)/max(dt,0.001))
-            wave.removeFirst()
-            wave.append(last + (level - last) * progress)
+        // 正常的静音由 PCM 零值推进。回调意外中断时也要把余下历史收干净。
+        let gap = now - audioTime
+        if gap.isFinite && gap > 0.08 {
+            let elapsed = Int(min(Double(wave.count),(gap-0.08)/0.008))
+            if elapsed > gapWindows {
+                let count = elapsed-gapWindows
+                wave.removeFirst(count)
+                wave.append(contentsOf:repeatElement(0.0,count:count))
+                gapWindows = elapsed
+            }
         }
-        wave[wave.count-1] = level
-        // 返字可能晚于声音。只让超过历史最高字数的更新触发一次短行程，后半段平滑收光。
-        let age = max(0, now - lastText)
-        let t = max(0, min(1, (0.56 - age) / 0.28))
-        energy = t * t * (3 - 2 * t)
+        let target = gap <= 0.08 ? max(input,pendingPeak) : 0
+        pendingPeak = 0
+        level += (target - level) * (1 - exp(-dt / (target > level ? 0.035 : 0.13)))
+        // 有声先走基础速度，新增有效字只加速。两条时间线独立收束，迟到的新字仍可单独回应。
+        let a = max(0,min(1,(0.32 - (now-lastVoice))/0.22))
+        let voice = a*a*(3-2*a)
+        let t = max(0,min(1,(0.56 - (now-lastText))/0.28))
+        let text = t*t*(3-2*t)
+        energy = max(0.84*voice,text)
         guard energy > 0 else { speed = 0; return }
-        speed += (pace - speed) * (1 - exp(-dt / 0.065))
-        phase = (phase + speed * energy * dt).truncatingRemainder(dividingBy: 1)
+        let goal = (0.23 + 0.10 * reflection) * voice + pace * text
+        speed += (goal - speed) * (1 - exp(-dt / 0.065))
+        phase = (phase + speed * dt).truncatingRemainder(dividingBy: 1)
     }
-    // 最近一帧放在中线，向两侧回放短历史。包络只做空间衰减，不生成假声音。
+    // 最右一列是最新短窗，左侧是过去的实际能量。减动时只做邻近短窗平均。
     func barHeights(count: Int, reduceMotion: Bool = false) -> [Double] {
-        let middle = count / 2
-        let average = reduceMotion ? wave.suffix(12).reduce(0,+) / 12 : 0
-        return (0..<count).map { index in
-            let distance = abs(index-middle)
-            let position = Double(distance)/Double(max(1, middle))
-            let sample = reduceMotion ? average : wave[max(0,wave.count-1-Int((12*position).rounded()))]
-            let amplitude = pow(max(0, min(1, (sample-0.018)/0.982)), 0.76)
-            let taper = 0.18 + 0.82 * exp(-2.45 * position * position)
-            return 2.65 + 29 * amplitude * taper
+        guard count > 0 else { return [] }
+        return (0..<count).map { index -> Double in
+            let position = max(0,wave.count-count+index)
+            var sample = wave[position]
+            if reduceMotion {
+                let neighbors = wave[max(0,position-3)...min(wave.count-1,position+3)]
+                sample = neighbors.reduce(0,+)/Double(neighbors.count)
+            }
+            let amplitude = pow(max(0,min(1,(sample-0.012)/0.988)),0.8)
+            return 2.65 + 29 * amplitude
         }
     }
     func waiting(at now: Double) -> Bool {
-        guard let start = voiceSince else { return false }
+        guard !settled, let start = voiceSince else { return false }
         return now - lastVoice <= 0.65 && now - max(start, lastText) >= 3
     }
     func brightness(at now: Double) -> Double {

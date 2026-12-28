@@ -194,7 +194,8 @@ final class Direct implements Link {
                 notifyCurrent(()->events.refined(id,value));
             } else if(frame.matches("receipt",3)){
                 Result result=Result.valueOf(f[2]);
-                String detail=frame.body.length<=16 ? frame.text() : "";
+                // 超长附体不可伪装成核验成功所要求的空附体。
+                String detail=frame.body.length<=16 ? frame.text() : null;
                 notifyCurrent(()->events.delivered(id,result,detail));
             } else if(frame.matches("fail",2)) notifyCurrent(()->events.failed(id));
             else throw new IOException();

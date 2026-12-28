@@ -6,7 +6,7 @@ final class Conflict: NSObject {
     private let panel: NSPanel
     private let drafts: [Draft]
     private var viewer: NSWindow?
-    private let name = "声笔 " + InstanceGate.version
+    private let name = InstanceGate.displayName + " " + InstanceGate.version
     init(_ detail:String, drafts:[Draft], startup:Bool) {
         self.drafts = drafts
         panel = NSPanel(contentRect:NSMakeRect(0,0,436,230),styleMask:[.titled,.nonactivatingPanel],
@@ -20,7 +20,7 @@ final class Conflict: NSObject {
         let header = NSTextField(wrappingLabelWithString:detail)
         header.font = .systemFont(ofSize:17,weight:.semibold)
         header.frame = NSMakeRect(24,165,388,45)
-        let text = "请在各版本的菜单里重新复制并保存暂存稿，再逐个退出声笔，最后重新打开 \(name)。"
+        let text = "请从各版本的菜单复制并保存暂存稿，逐个退出后再打开 \(name)。"
             + (startup ? "\n本次未接管按键、听写或手机连接。" :
                "\n本份已停止监听与接收，不会自行恢复或重投。" +
                (drafts.isEmpty ? "" : "退出前请查看保留稿，选中后按 ⌘C，粘贴到文稿中保存。"))

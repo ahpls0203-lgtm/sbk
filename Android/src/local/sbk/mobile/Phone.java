@@ -178,6 +178,11 @@ final class Phone implements Link.Events {
                     result==Link.Result.UNKNOWN ? Cue.CHECK : Cue.FAILED);
             return;
         }
+        // 成功回执只含回执号和 VERIFIED。附带留板或其他矛盾信息时保稿待核对。
+        if(result==Link.Result.VERIFIED && !"".equals(detail)){
+            result=Link.Result.UNKNOWN;
+            detail="";
+        }
         if(result==Link.Result.VERIFIED || result==Link.Result.MAC_CLIPBOARD) {
             if(sending!=Link.Source.CLIPBOARD){recovery="";savedReview=Review.NONE;}
             review=Review.NONE;

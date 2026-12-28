@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""离线生成声笔专用的 frp 配置。脚本不启动服务，不修改防火墙。"""
+"""离线生成言漾 VoxRipple 专用的 frp 配置。脚本不启动服务，不修改防火墙。"""
 import argparse
 import ipaddress
 import os
@@ -25,7 +25,7 @@ def private_host(host):
     ip = ipaddress.IPv4Address(address(host))
     allowed = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', '127.0.0.1/32')
     if not any(ip in ipaddress.ip_network(net) for net in allowed):
-        raise ValueError('只允许转发本机声笔的私网监听地址')
+        raise ValueError('只允许转发本机言漾 VoxRipple 的私网监听地址')
     return str(ip)
 
 
@@ -131,7 +131,7 @@ def main():
     cli.add_argument('--check', action='store_true', help='离线验证，临时身份用完即清')
     cli.add_argument('--relay', help='手机和 Mac 使用的自管中继地址')
     cli.add_argument('--bind', default='127.0.0.1', help='服务器上具体的监听 IPv4，默认仅本机')
-    cli.add_argument('--mac', help='声笔配对窗口显示的本机私网地址')
+    cli.add_argument('--mac', help='言漾 VoxRipple 配对窗口显示的本机私网地址')
     cli.add_argument('--control', type=int, default=38918)
     cli.add_argument('--mobile', type=int, default=38919)
     cli.add_argument('--out', type=Path, help='新的私密目录')

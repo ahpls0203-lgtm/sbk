@@ -39,6 +39,36 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
     private void status(Status next){ state=next; phone.status(next); }
     static void check(boolean value,String why){ if(!value)throw new AssertionError(why); }
 
+    void receiptCues(){
+        phone.attach();
+        status(Status.READY);
+        phone.record();
+        Listener previous=stream;
+        phone.cancel();
+        previous.level(.5f);
+        check(feedback.equals(Collections.singletonList(Phone.Cue.CANCEL)),"取消后不补开录声");
+        for(String detail:new String[]{"MAC_CLIPBOARD","MAC_DRAFT",null}){
+            phone.record();
+            phone.end(Phone.End.ORIGINAL);
+            previous.level(.5f);
+            stream.level(.5f);
+            phone.transcript(phone.pending,1,"短句",true);
+            String ticket=phone.pending;
+            phone.delivered(ticket,Result.VERIFIED,detail);
+            phone.delivered(ticket,Result.VERIFIED);
+            check(phone.editing() && phone.review==Phone.Review.CHECK &&
+                  feedback.get(feedback.size()-1)==Phone.Cue.CHECK,"矛盾成功回执不响成功音，保稿待核对");
+            phone.cancel();
+        }
+        check(feedback.size()==4 && !feedback.contains(Phone.Cue.VERIFIED),"快速停录无迟到音");
+        phone.clipboard("文字");
+        String ticket=phone.pending;
+        phone.delivered(ticket,Result.VERIFIED);
+        phone.delivered(ticket,Result.VERIFIED);
+        check(Collections.frequency(feedback,Phone.Cue.VERIFIED)==1,"同票仅一次确认音");
+        phone.close();
+    }
+
     void run(){
         phone.attach();
         phone.record(); phone.clipboard("不可送");
@@ -151,6 +181,7 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
         check(phone.mode==Phone.Mode.IDLE && phone.review==Phone.Review.NONE,"清稿不恢复旧警示");
         phone.record();phone.transcript(phone.pending,1,"未发",false);phone.failed(phone.pending);
         check(phone.review==Phone.Review.UNSENT && deliveries==sent+2,"未发送稿单独标注");
+        check(Collections.frequency(feedback,Phone.Cue.VERIFIED)==2,"只有明确核验的编辑稿和剪贴文字响成功音");
         phone.close();
         Motion flow=new Motion();
         flow.audio(.6f,1000);flow.update("甲",1000);
@@ -170,5 +201,5 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
               Motion.offset(105)<-5 && Motion.offset(350)==0,"减动静止与短震归位");
         System.out.println("PASS 未配对保护、终稿与回执、迟到事件、手工编辑、润色预览、剪贴直送、断线与后台释放、声波流光");
     }
-    public static void main(String[] args){ new PhoneChecks().run(); }
+    public static void main(String[] args){ new PhoneChecks().receiptCues(); new PhoneChecks().run(); }
 }

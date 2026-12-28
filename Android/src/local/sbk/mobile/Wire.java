@@ -100,7 +100,7 @@ final class Wire {
         return socket;
     }
     static byte[] proof(Peer peer,KeyPair mobile,byte[] nonce) throws GeneralSecurityException {
-        // 只签声笔协议的本次随机挑战，私钥留在手机。
+        // 只签本次配对协议的随机挑战，私钥留在手机。
         Signature sign=Signature.getInstance("SHA256withECDSA");
         sign.initSign(mobile.getPrivate());
         sign.update("sbk1-client".getBytes(StandardCharsets.US_ASCII));

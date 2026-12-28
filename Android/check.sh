@@ -23,12 +23,12 @@ if grep -E 'AudioRecord|[.]record[(]|ClipboardManager|[.]startRecording[(]' "$sr
 ./build.sh
 python3 - <<'PY'
 from zipfile import ZipFile, ZIP_STORED
-with ZipFile("dist/声笔.apk") as apk:
+with ZipFile("dist/言漾 VoxRipple.apk") as apk:
     for name in ("start","local","verified","copied","check","failed","network","cancel"):
         audio=apk.getinfo("assets/Tones/"+name+".wav")
         assert audio.compress_type==ZIP_STORED and apk.read(audio).startswith(b"RIFF")
     assert not any(".private" in name or name.endswith((".p12",".pass",".pem")) for name in apk.namelist())
 PY
 tools=../.tools/sdk/build-tools/35.0.0
-"$tools/aapt" dump badging dist/声笔.apk | grep -E '^package:|^sdkVersion:|^targetSdkVersion:|^launchable-activity:'
+"$tools/aapt" dump badging "dist/言漾 VoxRipple.apk" | grep -E '^package:|^sdkVersion:|^targetSdkVersion:|^launchable-activity:'
 (cd dist && shasum -a 256 -c SHA256SUMS)

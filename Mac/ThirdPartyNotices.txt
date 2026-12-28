@@ -1,4 +1,4 @@
-声笔 · Mac 玻璃悬浮窗
+言漾 VoxRipple · Mac 玻璃悬浮窗
 
 Silica · 面板外观对照、透明材质与外置阴影
 https://github.com/Jenesh11/Silica/tree/fa2267bed680924b145b2466945d2d146db7b109

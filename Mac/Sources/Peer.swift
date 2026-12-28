@@ -20,7 +20,7 @@ extension Data {
     }
 }
 
-// 对等端固定完整自签证书。私钥和已批准的手机公钥只保存在声笔单独的钥匙串条目。
+// 对等端固定完整自签证书。私钥和已批准的手机公钥只保存在本应用单独的钥匙串条目。
 struct PeerIdentity: Codable {
     private let secret: Data
     private let certificate: Data
@@ -89,7 +89,7 @@ struct PeerIdentity: Codable {
             try fresh.save()
             return fresh
         }
-        guard code == errSecSuccess, let data = result as? Data else { throw Notice("请允许声笔访问手机配对身份") }
+        guard code == errSecSuccess, let data = result as? Data else { throw Notice("请允许言漾 VoxRipple 访问手机配对身份") }
         return try JSONDecoder().decode(Self.self, from: data)
     }
     func save() throws {

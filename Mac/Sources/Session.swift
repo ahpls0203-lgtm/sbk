@@ -28,7 +28,37 @@ final class Session {
     // 只在内存保留状态文案。清除暂存稿或手机成稿替换它时，不再指向旧稿。
     private(set) var lastReceipt: String?
     private(set) var receiptStatus: String?
-    var draft: Draft? { didSet { if !running { lastReceipt = nil } } }
+    // 只留固定枚举。选音表示应用请求的声音，不能据此推断扬声器是否真的发声。
+    struct Receipt {
+        enum Step {
+            case delivery(Delivery.Stage), speech, refinement, cancelled
+            var label:String {
+                switch self {
+                case .delivery(let stage): return stage.rawValue
+                case .speech: return "收音或转写中断"
+                case .refinement: return "整理未完成"
+                case .cancelled: return "已取消"
+                }
+            }
+        }
+        enum Board:String { case untouched = "未动剪贴板", copied = "已复制", kept = "保留新复制", draft = "未复制，仅暂存" }
+        let step:Step
+        let board:Board
+        let cue:Cue?
+        var label:String {
+            [step.label,board.rawValue,cue.map { "选音 " + $0.label } ?? "静音"].joined(separator:" · ")
+        }
+    }
+    private(set) var receipts = [Receipt]()
+    private var deliveryStage = Delivery.Stage.protected
+    var draft: Draft? {
+        didSet {
+            if !running {
+                lastReceipt = nil
+                if draft == nil { receipts.removeAll() }
+            }
+        }
+    }
     private var gesture = Gesture()
     private var joining = Joining()
     private var microphone: Microphone?
@@ -208,7 +238,7 @@ final class Session {
             case .pause:
                 microphone?.pause()
                 stopped = now
-                hud.show("收尾中", now: now)
+                hud.pause(now:now)
             case .resume:
                 interrupted = true
                 if let stopped { start += max(0, now-stopped) }
@@ -216,12 +246,7 @@ final class Session {
                 lastSample = now
                 microphone?.resume()
                 message = "组合键已放行，收音曾短暂停顿"
-                hud.show("已续录 · 中间有停顿", now: now)
-                let id = owner
-                Task {
-                    try? await Task.sleep(for: .seconds(1))
-                    if id == owner, recording { hud.show(nil, now: now) }
-                }
+                hud.resume(now:now)
             case .drain:
                 microphone?.finish()
                 message = "正在收齐尾句"
@@ -242,7 +267,7 @@ final class Session {
         if !running || writing { return }
         if recording && now - lastSample > 5 { fail("未收到音频，请检查输入设备") }
         if let stopped, now - stopped > 25, joining.finalText == nil { fail("尾句超时，未写入") }
-        if IsSecureEventInputEnabled() { fail("检测到安全输入，听写已停止") }
+        if IsSecureEventInputEnabled() { fail("检测到安全输入，听写已停止",cue:.stored) }
     }
 
     private func clearAccess() {
@@ -317,7 +342,7 @@ final class Session {
             let client = options.cloud ? try configuredCloud() : nil
             try checkInput()
             record(client)
-        } catch { notStarted(error.localizedDescription) }
+        } catch { notStarted(error.localizedDescription,cue:Self.failureCue(error)) }
     }
     private static func sameFocus(_ first:AnyObject?, _ second:AnyObject?) -> Bool {
         guard let first, let second else { return first == nil && second == nil }
@@ -348,28 +373,39 @@ final class Session {
                       let front, front == NSWorkspace.shared.frontmostApplication?.processIdentifier,
                       Self.sameFocus(focus,FocusTarget.current()?.focusID), !remoteBusy(),
                       !(NSApp.isActive && NSApp.keyWindow != nil), now < deadline else {
-                    notStarted("未开始，请回目标处再按")
+                    notStarted("未开始，请回目标处再按",cue:.stored)
                     return
                 }
                 record(try configuredCloud())
-            } catch { notStarted(error.localizedDescription) }
+            } catch { notStarted(error.localizedDescription,cue:Self.failureCue(error)) }
         }
         message = "千问正在准备 · 尚未录音"
         onChange()
     }
     private func checkInput() throws {
-        guard !IsSecureEventInputEnabled(), FocusTarget.current()?.sensitive != true else { throw Notice("安全输入中，无法听写") }
+        guard !IsSecureEventInputEnabled(), FocusTarget.current()?.sensitive != true else { throw Notice("安全输入中，无法听写",kind:.protection) }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             throw Notice("请在设置中允许麦克风")
         }
     }
-    private func notStarted(_ status:String,ready:Bool = false) {
+    // 先区分请求取消，再按连接、保护和真实失败选择对应提示音。
+    private static func failureCue(_ error:Error) -> Cue {
+        if error is CancellationError { return .cancel }
+        if let urlError = error as? URLError { return urlError.code == .cancelled ? .cancel : .network }
+        guard let notice = error as? Notice else { return .failed }
+        switch notice.kind {
+        case .connection: return .network
+        case .protection: return .stored
+        case .failure: return .failed
+        }
+    }
+    private func notStarted(_ status:String,ready:Bool = false,cue:Cue = .failed) {
         unlock = nil
         gesture.reset(now:now)
         message = status.replacingOccurrences(of:"\n",with:" · ")
         hud.begin(now)
         hud.end(status,now:now,symbol:ready ? .ready : .failed)
-        if !ready, options.soundsOn { sound(.failed) }
+        if !ready, options.soundsOn { sound(cue) }
         onChange()
     }
     // 异常后的手动重试也只允许静默读取，重试完成不会开录。
@@ -389,7 +425,7 @@ final class Session {
                 notStarted("千问已解锁\n请回到目标处开始",ready:true)
             } catch {
                 guard !Task.isCancelled, allowed() else { return }
-                notStarted(access.issue ?? "未就绪，请在百炼页重试")
+                notStarted(access.issue ?? "未就绪，请在百炼页重试",cue:.stored)
             }
         }
         onChange()
@@ -407,19 +443,20 @@ final class Session {
         start = now
         lastSample = now
         receivedAudio = false
+        deliveryStage = .protected
         stopped = nil
         interrupted = false
         boardVersion = NSPasteboard.general.changeCount
         let source = Microphone()
-        source.onLevel = { [weak self] level in
+        source.onWindows = { [weak self] levels, captured in
             Task { @MainActor in
-                guard let self, self.owner == id else { return }
-                if !self.receivedAudio, self.recording, self.options.soundsOn {
+                guard let self, self.owner == id, self.recording, captured >= self.lastSample else { return }
+                if !self.receivedAudio, self.options.soundsOn {
                     self.sound(self.options.cloud ? .start : .local)
                 }
                 self.receivedAudio = true
-                self.lastSample = self.now
-                self.hud.volume(level, now: self.now)
+                self.lastSample = captured
+                self.hud.volume(levels, now:captured)
             }
         }
         microphone = source
@@ -445,7 +482,7 @@ final class Session {
                 resolve()
             } catch {
                 guard owner == id else { return }
-                fail((error as? Notice)?.message ?? "转写中断，请检查服务和网络",network:error is URLError)
+                fail((error as? Notice)?.message ?? "转写中断，请检查服务和网络",cue:Self.failureCue(error))
             }
         }
         onChange()
@@ -479,13 +516,15 @@ final class Session {
             guard owner == id else { return }
             guard let result else {
                 finish(issue.summary,hint:issue.hint,attention:issue != .cancelled,
-                       symbol:issue == .cancelled ? .cancelled : issue == .network ? .network : .failed)
+                       symbol:issue == .cancelled ? .cancelled : issue == .network ? .network : .failed,
+                       cueOverride:issue == .protection ? .stored : nil)
                 return
             }
             let title = receipt(result, requested: requested) + (interrupted ? " · 曾暂停收音" : "")
             let extra = title.dropFirst(result.explanation.count)
             finish(title, verified: result == .verified, summary:Self.deliverySummary(result) + extra,
-                   hint:Self.deliveryHint(result),attention:result != .verified,symbol:Self.mark(result))
+                   hint:Self.deliveryHint(result),attention:result.needsAttention,
+                   symbol:Self.mark(result),outcome:result)
         }
     }
 
@@ -504,7 +543,9 @@ final class Session {
                 } catch { return }
             }
         }
-        return await Delivery.live(text, boardVersion: boardVersion, permitted: allowed,
+        return await Delivery.live(text, boardVersion:boardVersion, permitted:allowed, stage:{ stage in
+            if self.owner == id { self.deliveryStage = stage }
+        },
                                    observe: learn && options.learning ? watcher : nil)
     }
 
@@ -522,7 +563,8 @@ final class Session {
         switch result {
         case .verified: return .verified
         case .copied: return .copied
-        case .uncertain, .uncertainCopied, .uncertainNewerCopy: return .check
+        case .uncertainCopied: return .review
+        case .uncertain, .uncertainNewerCopy: return .check
         case .protected: return .secure
         case .newerCopy, .stored: return .stored
         }
@@ -531,9 +573,9 @@ final class Session {
         switch result {
         case .verified: return result.explanation
         case .copied: return "已复制 · 按 ⌘V 粘贴"
-        case .uncertain: return "写入未核验，稿件在菜单\n先检查目标，勿重复粘贴"
+        case .uncertain: return "写入未核验，请先检查目标\n缺稿可从言漾 VoxRipple 菜单取回，勿重复粘贴"
         case .uncertainCopied: return "写入未确认，已复制\n先看目标，缺字再按 ⌘V"
-        case .uncertainNewerCopy: return "写入未核验，保留新复制\n先检查目标，勿重复粘贴"
+        case .uncertainNewerCopy: return "先核对目标，写入未确认\n已保留新复制，缺稿可从言漾 VoxRipple 菜单重新复制"
         case .stored: return "未写入，已暂存\n请从菜单重新复制"
         case .protected: return "安全输入中，未写入\n换个位置，从菜单复制"
         case .newerCopy: return "已识别，保留新剪贴板\n未写入，可从菜单复制"
@@ -542,6 +584,24 @@ final class Session {
     func remember(_ status: String, summary: String? = nil) {
         lastReceipt = summary ?? status
         receiptStatus = status
+    }
+    private func rememberResult(_ outcome:Outcome?, symbol:HUDMark, cue:Cue?) {
+        let step:Receipt.Step
+        let board:Receipt.Board
+        if let outcome {
+            step = .delivery(outcome == .protected ? .protected : deliveryStage)
+            switch outcome {
+            case .verified: board = .untouched
+            case .copied, .uncertainCopied: board = .copied
+            case .newerCopy, .uncertainNewerCopy: board = .kept
+            case .stored, .protected, .uncertain: board = .draft
+            }
+        } else {
+            step = symbol == .cancelled ? .cancelled : joining.polish == true && joining.finalText != nil ? .refinement : .speech
+            board = .untouched
+        }
+        receipts.insert(Receipt(step:step,board:board,cue:cue),at:0)
+        if receipts.count > 3 { receipts.removeLast() }
     }
 
     // 只有实际完成检查的稿件才可投递，失败或空白时不调用写入途径。
@@ -589,17 +649,20 @@ final class Session {
         draft = previous
         finish("已取消，未写入",symbol:.cancelled)
     }
-    private func fail(_ reason: String,network:Bool = false) {
+    private func fail(_ reason: String,cue:Cue = .failed) {
         let partial = joining.finalText == nil && !latest.isEmpty
         if partial { draft = Draft(latest, partial: true) }
         if let final = joining.finalText, !joining.dispatched { draft = Draft(final) }
         let status = reason == "未识别到文字" ?
             (receivedAudio ? "已收到音频，未识别到文字" : "未收到音频，请检查输入设备") : reason
         finish(status,summary:partial ? status + " · 可从菜单复制片段" : nil,attention:partial || joining.finalText != nil,
-               symbol:network ? .network : .failed)
+               symbol:cue == .network ? .network : .failed,cueOverride:cue)
     }
     private func finish(_ status: String, verified: Bool = false, summary: String? = nil, hint: String? = nil,
-                        attention: Bool = false, symbol:HUDMark? = nil) {
+                        attention: Bool = false, symbol:HUDMark? = nil, outcome:Outcome? = nil,
+                        cueOverride:Cue? = nil) {
+        let cue:Cue? = options.soundsOn && !blocked ? (cueOverride ?? symbol.map { Cue($0) }) : nil
+        if let symbol { rememberResult(outcome,symbol:symbol,cue:cue) }
         owner = nil
         previous = nil
         timer?.invalidate()
@@ -618,7 +681,7 @@ final class Session {
         message = status
         remember(status,summary:summary)
         hud.end(hint ?? status,verified:verified,now:now,attention:attention,symbol:symbol)
-        if let symbol, options.soundsOn, !blocked { sound(Cue(symbol)) }
+        if let cue { sound(cue) }
         onChange()
     }
     func copy(original: Bool) {
@@ -668,6 +731,7 @@ final class Session {
         keys.stop()
         learning.stop()
         if running { finish("听写已停止") }
+        receipts.removeAll()
         hud.close()
     }
 }

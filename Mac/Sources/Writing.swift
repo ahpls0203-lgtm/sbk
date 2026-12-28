@@ -34,7 +34,7 @@ enum KeyStore {
         return "cn-beijing.signed." + hash.map { String(format:"%02x",$0) }.joined()
     }()
     private static func query() throws -> [String: Any] {
-        guard let account else { throw Notice("无法确认声笔签名，请重新安装") }
+        guard let account else { throw Notice("无法确认言漾 VoxRipple 的签名，请重新安装") }
         return [kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: "local.sbk.VoicePen.dashscope",
                 kSecAttrAccount as String: account]

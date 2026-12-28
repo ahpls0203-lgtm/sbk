@@ -2,8 +2,10 @@ import AVFoundation
 import Speech
 
 struct Notice: LocalizedError {
+    enum Kind { case failure, protection, connection }
     let message: String
-    init(_ message: String) { self.message = message }
+    let kind: Kind
+    init(_ message: String, kind: Kind = .failure) { self.message = message; self.kind = kind }
     var errorDescription: String? { message }
 }
 
@@ -39,7 +41,7 @@ final class Resampler {
 }
 
 enum Sample {
-    static func stream(paced: Bool, level: @escaping @Sendable (Double) -> Void = { _ in }) throws -> PCM {
+    static func stream(paced: Bool, windows: (@Sendable ([Double]) -> Void)? = nil) throws -> PCM {
         guard let url = Bundle.main.url(forResource: "demo", withExtension: "aiff") else {
             throw Notice("缺少内置合成短句")
         }
@@ -47,6 +49,7 @@ enum Sample {
         let converter = try Resampler(file.processingFormat)
         return PCM { sink in
             let task = Task.detached {
+                var meter = Meter()
                 do {
                     while file.framePosition < file.length {
                         try Task.checkCancellation()
@@ -56,12 +59,15 @@ enum Sample {
                         try file.read(into: input)
                         guard input.frameLength > 0 else { break }
                         if let block = try converter.convert(input) {
-                            level(Meter.level(block))
+                            windows?(meter.windows(block))
                             sink.yield(block)
                             if paced { try await Task.sleep(nanoseconds: UInt64(block.frameLength) * 62_500) }
                         }
                     }
-                    while let block = try converter.convert(nil) { sink.yield(block) }
+                    while let block = try converter.convert(nil) {
+                        windows?(meter.windows(block))
+                        sink.yield(block)
+                    }
                     sink.finish()
                 } catch { sink.finish(throwing: error) }
             }

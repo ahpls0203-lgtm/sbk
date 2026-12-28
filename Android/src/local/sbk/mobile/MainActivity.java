@@ -18,6 +18,7 @@ import android.widget.*;
 import java.util.function.Consumer;
 
 public class MainActivity extends Activity implements Phone.UI {
+    static final String APP_NAME="言漾 VoxRipple";
     Link link;
     Home home;
     Phone phone;
@@ -170,7 +171,7 @@ public class MainActivity extends Activity implements Phone.UI {
         if(phone.mode!=Phone.Mode.IDLE || !unlocked()) return;
         if(!sticky || !(link instanceof Direct) || !((Direct)link).paired()){ settings(); return; }
         if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED){
-            notice("请先在声笔中轻点语音键，允许麦克风"); return;
+            notice("请在"+APP_NAME+" 中点语音键，允许使用麦克风"); return;
         }
         tapUntil=deadline;
         ui.postAtTime(expireTap,tapUntil);
@@ -545,7 +546,7 @@ public class MainActivity extends Activity implements Phone.UI {
             case READY: statusText.setText(detail.isEmpty()?"已连接 Mac":detail);break;
             case CONNECTING: statusText.setText(detail.isEmpty()?"正在连接 Mac":detail); break;
             case OFFLINE: statusText.setText(detail.isEmpty()?"Mac 已断开":detail);break;
-            default: statusText.setText(detail.isEmpty()?"在 Mac 菜单栏打开声笔，选择「连接手机」，再扫描配对码。":detail);
+            default: statusText.setText(detail.isEmpty()?"在 Mac 菜单栏打开"+APP_NAME+"，\n选择「连接手机」，再扫描配对码。":detail);
         }
         if(direct==null) return;
         if(direct.paired()){
@@ -639,6 +640,6 @@ public class MainActivity extends Activity implements Phone.UI {
             row(column,action("恢复上次草稿",false,()->{sheet.dismiss();phone.recover();}));
         }
         row(column,action("完成",false,()->sheet.dismiss()));
-        showSheet("声笔设置",column);
+        showSheet(APP_NAME+" 设置",column);
     }
 }

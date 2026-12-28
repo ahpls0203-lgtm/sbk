@@ -1,11 +1,11 @@
-"""声笔双端共用的短提示音。只合成 PCM 文件，不打开任何声音设备。"""
+"""言漾 VoxRipple 双端提示音。只处理构建资源，不打开声音设备。"""
+import argparse
 import math
 import struct
-import sys
 import wave
 from pathlib import Path
 
-# 起点、时长、起音频率、落音频率、相对振幅。开录用单次上扬，回执用不同音程和节奏。
+# 起点、时长、起音频率、落音频率、相对振幅。
 tones = {
     'start':    [(0,.259,253,257,.95)],
     'local':    [(0,.078,305,290,.44),(.054,.224,225,229,.88)],
@@ -16,12 +16,34 @@ tones = {
     'network':  [(0,.099,311,282,.74),(.118,.096,278,251,.74),(.236,.125,246,213,.77)],
     'cancel':   [(0,.153,238,186,.62)]
 }
+# 起点、时长、频率、相位、振幅。错开起音和收音，低声部先退，避免长时间共用同一基频和整数泛音。
+opening = [(0,.162,174.6,.03,.37),(.005,.223,259.8,.33,.57),
+           (.013,.286,394.4,.54,.47),(.026,.304,441.1,.09,.31),(.042,.289,587.5,.76,.16)]
+chords = {
+    'start': opening,
+    'local': [(0,.080,348.9,.18,.30)] + [(t+.035,*part) for t,*part in opening],
+    'check': [(0,.191,219.8,.09,.36),(.008,.233,331.2,.40,.52),(.020,.245,493.9,.67,.34)]
+}
 rate = 44100
+def pad(t, duration, frequency, offset, gain):
+    if t < 0 or t >= duration:
+        return 0
+    rise = math.sin(math.pi/2 * min(1,t/min(.032,duration*.18)))**2
+    tail = math.cos(t/duration*math.pi/2)**2
+    phase = math.tau*(frequency*t+offset)
+    body = math.sin(phase) + .14*math.sin(phase + math.tau*2.6*t + .7)
+    # 两次很轻的散射拖尾，作用于合成声本身，不处理任何人声。
+    air = 0
+    for delay, amount in ((.023,.115),(.047,.061)):
+        if t > delay:
+            air += amount*(1-math.exp(-(t-delay)/.014))*math.sin(phase-math.tau*frequency*delay)
+    return rise*tail*gain*(body+air)
+
 def component(t, duration, start, end, gain, opening):
     if t < 0 or t >= duration:
         return 0
     if opening:
-        # 轻铃的低频快速衰减，主要泛音错开整数倍，降低扬声器回录被识别成鼻音的风险。
+        # 保持手机端既有轻铃，不跟随 Mac 听感调整。
         phase = math.tau * (end*t + (start-end)*.034*(1-math.exp(-t/.034)))
         rise = (1-math.exp(-t/.0038))**2
         tail = math.cos(t/duration*math.pi/2)**1.45
@@ -37,20 +59,41 @@ def component(t, duration, start, end, gain, opening):
     air = .043*math.sin(4.91*phase + 1.5*math.sin(7.7*phase)) * math.exp(-t/.026)
     return gain*rise*tail*(body+air)
 
-def render(name, notes, folder):
+def synthesize(name, mac):
+    chord = mac and name in chords
+    notes = chords[name] if chord else tones[name]
     frames = round(rate * max(n[0]+n[1] for n in notes))
-    opening = name in ('start','local')
-    samples = [sum(component(i/rate-n[0],*n[1:],opening) for n in notes) for i in range(frames)]
+    if chord:
+        samples = [sum(pad(i/rate-n[0],*n[1:]) for n in notes) for i in range(frames)]
+    else:
+        opening = name in ('start','local')
+        samples = [sum(component(i/rate-n[0],*n[1:],opening) for n in notes) for i in range(frames)]
     peak = max(map(abs,samples))
-    scale = .183/max(peak,.65)
-    pcm = [round(v*scale*32767) for v in samples]
-    assert pcm[0] == pcm[-1] == 0 and 3700 < max(map(abs,pcm)) < 6300
-    with wave.open(str(folder/(name+'.wav')),'wb') as out:
+    scale = .129/peak if chord else .183/max(peak,.65)
+    return [round(v*scale*32767) for v in samples]
+
+def write_pcm(file, pcm):
+    with wave.open(file,'wb') as out:
         out.setparams((1,2,rate,0,'NONE',''))
-        out.writeframes(struct.pack('<%dh'%frames,*pcm))
+        out.writeframes(struct.pack('<%dh'%len(pcm),*pcm))
+
+def render(name, mac, folder):
+    pcm = synthesize(name,mac)
+    assert pcm[0] == pcm[-1] == 0 and 3700 < max(map(abs,pcm)) < 6300
+    write_pcm(str(folder/(name+'.wav')),pcm)
 
 if __name__ == '__main__':
-    folder = Path(sys.argv[1])
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--mac',action='store_true',help='使用 Mac 和声')
+    parser.add_argument('--audition',action='store_true',help='只导出三段试听，不覆盖已有文件')
+    parser.add_argument('folder',type=Path)
+    args = parser.parse_args()
+    folder = args.folder
     folder.mkdir(parents=True,exist_ok=True)
-    for name,notes in tones.items():
-        render(name,notes,folder)
+    if args.audition:
+        for name in chords:
+            with (folder/(name+'.wav')).open('xb') as file:
+                write_pcm(file,synthesize(name,args.mac))
+    else:
+        for name in tones:
+            render(name,args.mac,folder)

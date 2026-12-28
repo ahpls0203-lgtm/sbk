@@ -96,7 +96,7 @@ private final class Spectrum: NSView {
         }
         return (0..<count).map { (point($0), point($0 + 1), Double($0) / Double(count)) }
     }()
-    // 声音只改变两段反光的长度、厚度和亮度，不借用文字的行进相位。
+    // 局部反光随音量明暗，外圈色段另按周长连续走动。
     private func reflect(_ ctx:CGContext, in p:NSRect) {
         guard sound > 0.001 else { return }
         // 浅玻璃用深蓝内缘托住一线青光。暗底仍保留明亮的蓝紫反射。
@@ -127,7 +127,7 @@ private final class Spectrum: NSView {
     }
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        // 外缘保留玻璃高光。向内由窄到宽衰减，亮芯只出现在有新字的前沿。
+        // 外缘保留玻璃高光。每段中央保持本色，两端渐变，便于看清长边和圆头上的位移。
         let p = Capsule.pill.insetBy(dx:1.1,dy:1.1)
         ctx.addPath(CGPath(roundedRect:p,cornerWidth:p.height/2,cornerHeight:p.height/2,transform:nil))
         ctx.clip()
@@ -141,21 +141,25 @@ private final class Spectrum: NSView {
             ctx.strokePath()
             return
         }
+        let dark = effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua
         let colors = segments.map { segment -> (CGColor, CGColor) in
             let u = segment.2
             let light = Glint.sample(u, phase:phase)
-            let hue = (u + 1.63 - phase).truncatingRemainder(dividingBy:1)
+            let band = (u + 1.63 - phase).truncatingRemainder(dividingBy:1) * 7
+            let index = floor(band)
+            let blend = min(1,max(0,(band-index-0.24)/0.52))
+            let hue = ((index + blend*blend*(3-2*blend))/7).truncatingRemainder(dividingBy:1)
             let gain = light.tail * energy
-            let white = light.core * energy
-            // 白芯下面铺一层饱和蓝，向内收成薄晕。行进时只降低余下光带的亮度。
-            let base = 0.49 - 0.21 * energy
-            let line = NSColor(hue:hue, saturation:energy * (0.72 + 0.23 * gain) * (1 - white),
-                               brightness:1, alpha:base + (1 - base) * max(white,gain))
-            let halo = NSColor(hue:hue, saturation:0.99, brightness:1, alpha:0.045 * energy + 0.955 * gain)
+            let white = light.core * energy * (dark ? 1 : 0.73)
+            let base = 0.30 + 0.56 * energy
+            let saturation = min(1,energy*1.3) * (dark ? 0.75 : 0.94) * (1-white)
+            let line = NSColor(hue:hue,saturation:saturation,brightness:dark ? 1 : 0.84+white*0.16,
+                               alpha:base+(1-base)*max(white,gain))
+            let halo = NSColor(hue:hue, saturation:0.94, brightness:1, alpha:0.18 * energy + 0.82 * gain)
             return (line.cgColor, halo.cgColor)
         }
         ctx.setLineCap(.round)
-        for (width, alpha) in [(13.0,0.10),(8.0,0.21),(5.1,0.34),(3.1,0.52),(1.15,0.97)] {
+        for (width, alpha) in [(13.0,0.10),(8.0,0.21),(5.1,0.34),(3.1,0.52),(1.55,0.97)] {
             ctx.saveGState()
             ctx.setAlpha(alpha)
             ctx.beginTransparencyLayer(auxiliaryInfo: nil)
@@ -175,7 +179,8 @@ private final class Spectrum: NSView {
 
 // 文字仅用于菜单与辅助朗读；悬浮窗各状态只画原生符号。
 enum HUDMark: String {
-    case verified = "checkmark", copied = "doc.on.doc", check = "exclamationmark.triangle"
+    case verified = "checkmark", copied = "doc.on.doc", check = "eye"
+    case review = "doc.text.magnifyingglass"
     case stored = "tray.and.arrow.down", failed = "exclamationmark.octagon", secure = "lock"
     case network = "wifi.slash", cancelled = "xmark", working = "ellipsis", waiting = "ellipsis.circle", ready = "lock.open"
 }
@@ -324,9 +329,9 @@ final class Capsule: NSView {
         aura.isHidden = verified
         let waiting = message == nil && flow.waiting(at: now)
         let light = display.reduceMotion && !flow.settled ? 0.69 : flow.brightness(at: now)
-        aura.alphaValue = light * (waiting ? 0.70 : 1) * (display.reduceTransparency ? 0.67 : 1)
+        aura.alphaValue = light * (display.reduceTransparency ? 0.67 : 1)
         let phase = display.reduceMotion && lastPhase >= 0 ? lastPhase : flow.phase
-        let energy = display.reduceMotion || waiting ? 0 : flow.energy
+        let energy = display.reduceMotion || message != nil ? 0 : flow.energy
         let sound = display.reduceMotion || message != nil ? 0 : flow.reflection
         if phase != lastPhase || aura.waiting != waiting || aura.energy != energy || aura.sound != sound {
             aura.waiting = waiting
@@ -346,8 +351,9 @@ final class Capsule: NSView {
 #if GLASS_STUDY
         alternate?.frame = box
 #endif
+        // 收尾时动画已停，结果还没出来。只有真正失败的调用点可以指定失败图形。
         let mark: HUDMark? = verified ? .verified : symbol ?? (waiting ? .waiting :
-            message == nil ? nil : flow.settled ? .failed : .working)
+            message == nil ? nil : .working)
         if face.mark != mark || accessibilityLabel() == nil {
             setAccessibilityElement(true)
             setAccessibilityRole(.image)
@@ -524,18 +530,32 @@ final class HUD {
     }
     func update(_ text: String, now: Double) { if ended == nil { flow.transcript(text, at:now) } }
     func volume(_ level: Double, now: Double) { if ended == nil { flow.volume(level, at:now) } }
+    func volume(_ levels: [Double], now: Double) { if ended == nil { flow.volume(levels,at:now) } }
+    func pause(now:Double) {
+        guard ended == nil else { return }
+        stopFrames()
+        flow.settle()
+        show("收尾中",now:now)
+    }
+    func resume(now:Double) {
+        guard ended == nil, flow.settled else { return }
+        flow = flow.resuming(at:now)
+        show(nil,now:now)
+        animateFrames()
+    }
     func show(_ message: String?, now: Double) { if ended == nil { hint = message; draw(now) } }
     func draw(_ now: Double) {
         guard ended == nil else { return }
         flow.tick(now)
-        capsule.refresh(flow: flow, elapsed: now - start, now: now, message: hint, verified: false)
+        capsule.refresh(flow:flow,elapsed:now-start,now:now,message:hint,verified:false,
+                        symbol:hint == nil ? nil : .working)
     }
     func end(_ message: String, verified: Bool = false, now: Double, attention:Bool = false, symbol:HUDMark? = nil) {
         guard ended == nil else { return }
         ended = now
         stopFrames()
         flow.settle()
-        let alert = attention && !verified
+        let alert = attention && !verified && symbol != .review && symbol != .check
         capsule.refresh(flow:flow,elapsed:now-start,now:now,message:message,verified:verified,attention:alert,symbol:symbol)
         if panel.isVisible && NSWorkspace.shared.isVoiceOverEnabled {
             NSAccessibility.post(element:capsule,notification:.announcementRequested,

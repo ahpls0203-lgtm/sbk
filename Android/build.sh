@@ -15,7 +15,8 @@ export TMPDIR="$stage" ANDROID_USER_HOME="$stage/preferences"
 mkdir -p "$stage"/{classes,gen,dex}
 cp -R assets "$stage/assets"
 python3 "$root/Mac/Scripts/Tones.py" "$stage/assets/Tones"
-"$tools/aapt2" compile --dir res -o "$stage/resources.zip"
+# 保留五档浅深图标的原始 PNG，打包后仍可与定稿逐字节比对。
+"$tools/aapt2" compile --no-crunch --dir res -o "$stage/resources.zip"
 "$tools/aapt2" link -A "$stage/assets" -0 wav --manifest AndroidManifest.xml -I "$platform" -o "$stage/base.apk" \
     --java "$stage/gen" --min-sdk-version 31 --target-sdk-version 36 "$stage/resources.zip"
 find src "$stage/gen" -name '*.java' -print > "$stage/source-list"
@@ -46,6 +47,6 @@ fi
     --v4-signing-enabled false --out "$stage/voicepen.apk" "$stage/aligned.apk"
 "$tools/apksigner" verify --verbose "$stage/voicepen.apk"
 "$tools/zipalign" -c 4 "$stage/voicepen.apk"
-mv "$stage/voicepen.apk" "dist/声笔.apk"
-(cd dist && shasum -a 256 声笔.apk > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
-echo "$PWD/dist/声笔.apk"
+mv "$stage/voicepen.apk" "dist/言漾 VoxRipple.apk"
+(cd dist && shasum -a 256 "言漾 VoxRipple.apk" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+echo "$PWD/dist/言漾 VoxRipple.apk"

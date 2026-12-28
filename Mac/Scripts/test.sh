@@ -2,11 +2,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ "${1:-}" != "--existing" ]]; then Scripts/build.sh; fi
-app="$PWD/dist/声笔.app"
+app="$PWD/dist/言漾 VoxRipple.app"
 codesign --verify --strict --verbose "$app"
 plutil -lint "$app/Contents/Info.plist"
 [[ "$(plutil -extract LSUIElement raw "$app/Contents/Info.plist")" == true ]]
 [[ -s "$app/Contents/Resources/VoicePen.icns" && -s "$app/Contents/Resources/demo.aiff" ]]
+for icon in VoicePen.icns VoicePenDark.icns; do
+    cmp "Resources/$icon" "$app/Contents/Resources/$icon"
+done
 cmp ThirdPartyNotices.txt "$app/Contents/Resources/ThirdPartyNotices.txt"
 glass=$(plutil -extract VoicePenGlassMode raw "$app/Contents/Info.plist")
 [[ "${PUBLIC_GLASS:-0}" != 1 || "$glass" == PUBLIC_GLASS ]]

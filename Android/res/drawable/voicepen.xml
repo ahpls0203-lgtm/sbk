@@ -1,11 +1,6 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="96dp" android:height="96dp" android:viewportWidth="96" android:viewportHeight="96">
-    <path android:fillColor="#172F3B" android:pathData="M24,2 H72 Q94,2 94,24 V72 Q94,94 72,94 H24 Q2,94 2,72 V24 Q2,2 24,2 Z"/>
-    <group>
-        <path android:strokeWidth="5" android:strokeColor="#F77598" android:pathData="M48,14 A34,34 0,0 1,82 48"/>
-        <path android:strokeWidth="5" android:strokeColor="#79EACC" android:pathData="M82,48 A34,34 0,0 1,48 82"/>
-        <path android:strokeWidth="5" android:strokeColor="#7CA7FF" android:pathData="M48,82 A34,34 0,0 1,14 48"/>
-        <path android:strokeWidth="5" android:strokeColor="#FFCB63" android:pathData="M14,48 A34,34 0,0 1,48 14"/>
-        <path android:strokeWidth="5" android:strokeColor="#FFFFFF" android:strokeLineCap="round" android:pathData="M29,43 V53 M38,36 V60 M48,28 V68 M58,38 V58 M67,44 V52"/>
-    </group>
+    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <!-- 通知仅用透明底声波遮罩，颜色交给系统。 -->
+    <path android:strokeWidth="2.4" android:strokeColor="#FFFFFFFF" android:strokeLineCap="round"
+        android:pathData="M3,10 V14 M7.5,6 V18 M12,3 V21 M16.5,8 V16 M21,10 V14"/>
 </vector>
