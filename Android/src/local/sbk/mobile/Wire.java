@@ -22,13 +22,31 @@ final class Wire {
         } catch(IllegalArgumentException ignored){ }
         throw new IOException("编码无效");
     }
+    static boolean validInvitation(String value) {
+        if(value==null || value.length()>192) return false;
+        try { new Peer(value,true); return true; } catch(IOException invalid){ return false; }
+    }
     static final class Peer {
         final InetAddress address;
         final int port;
         final byte[] pin;
         final String token;
+        final String sitePin,relayRoute;
+        boolean relayOnly(){return !sitePin.isEmpty();}
         Peer(String invitation,boolean pairing) throws IOException {
+            if(invitation==null || invitation.length()>192) throw new IOException("配对码无效");
             String[] parts=invitation.trim().split(":",-1);
+            if("sbkr1".equals(parts[0])){
+                if(parts.length!=(pairing?5:4)) throw new IOException("跨网配对码不完整");
+                sitePin=encode(decode(parts[1],32));
+                relayRoute=encode(decode(parts[2],32));
+                pin=decode(parts[3],32);
+                token=pairing?encode(decode(parts[4],16)):"";
+                address=null;
+                port=0;
+                return;
+            }
+            sitePin=relayRoute="";
             if(parts.length!=(pairing?5:4) || !"sbk1".equals(parts[0]) || !parts[2].matches("[1-9][0-9]{0,4}"))
                 throw new IOException("配对码不完整");
             port=Integer.parseInt(parts[2]);
@@ -47,7 +65,10 @@ final class Wire {
             pin=decode(parts[3],32);
             token=pairing?encode(decode(parts[4],16)):"";
         }
-        String saved() { return "sbk1:"+address.getHostAddress()+":"+port+":"+encode(pin); }
+        String saved() {
+            if(relayOnly()) return "sbkr1:"+sitePin+":"+relayRoute+":"+encode(pin);
+            return "sbk1:"+address.getHostAddress()+":"+port+":"+encode(pin);
+        }
     }
 
     // 远程配置仅改变 TCP 目的地。扫码、手动邀请和已固定的 Mac 证书完全独立。
@@ -165,10 +186,12 @@ final class Wire {
         return socket(peer,null);
     }
     static SSLSocket socket(Peer peer,SSLSocket outer) throws GeneralSecurityException,IOException {
+        if(peer.relayOnly() && outer==null) throw new IOException("跨网配对仅限预置站点");
         SSLContext tls=SSLContext.getInstance("TLS");
         tls.init(null,new TrustManager[]{new Pinned(peer)},null);
         SSLSocket socket=(SSLSocket)(outer==null ? tls.getSocketFactory().createSocket() :
-                tls.getSocketFactory().createSocket(outer,peer.address.getHostAddress(),peer.port,true));
+                tls.getSocketFactory().createSocket(outer,peer.relayOnly()?outer.getInetAddress().getHostAddress():
+                        peer.address.getHostAddress(),peer.relayOnly()?outer.getPort():peer.port,true));
         socket.setEnabledProtocols(new String[]{"TLSv1.3"});
         socket.setSoTimeout(7000);
         socket.setTcpNoDelay(true);

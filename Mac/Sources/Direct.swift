@@ -91,6 +91,14 @@ final class DirectServer {
     private var identity: PeerIdentity
     private let site:RelaySite?
     let relayOnly:Bool
+    private let pairingMode:Bool
+    var recruiting:Bool { pairingMode && !paired }
+    var remoteBound:Bool { identity.remoteSite != nil }
+    private var probe:RelayAdmission?
+    private var opening:Task<Void,Never>?
+    private var awaitingConfirmation:PeerIdentity?
+    private var confirming: (UUID)->Void = { _ in }
+    var checking:Bool { probe != nil || opening != nil }
     var remote:Bool { current?.remote ?? relayOnly }
     private var auxiliary:NWListener?
     private var preparingBackup:Task<Void,Never>?
@@ -99,14 +107,14 @@ final class DirectServer {
     private var tunnel:RelayTunnel?
     private(set) var relayStatus = ""
     var canRelay:Bool { site != nil && identity.route != nil && paired }
-    var pairing:Data? { identity.approved.map { identity.pin + $0 } }
+    var pairing:Data? { identity.phoneKey.map { identity.pin + $0 } }
     // 站点准入只用传输行中原始 ASCII 串的摘要，不导出相遇号、证书或对端身份。
     nonisolated static func fingerprint(_ route:String) -> String? {
         guard route.utf8.count == 43, Data(wire64:route)?.count == 32 else { return nil }
         return SHA256.hash(data:Data(route.utf8)).map { String(format:"%02x",$0) }.joined()
     }
     var routeFingerprint:String? {
-        guard !stopped, canRelay, let route=identity.route else { return nil }
+        guard !stopped, canRelay || recruiting, let route=identity.route else { return nil }
         return Self.fingerprint(route)
     }
     func writeRouteFingerprint(_ expected:String, to url:URL) throws {
@@ -116,7 +124,7 @@ final class DirectServer {
     }
     private let persist: (PeerIdentity) async throws -> Void
     private var approval:Task<Void,Never>?
-    var approving:Bool { approval != nil }
+    var approving:Bool { approval != nil || awaitingConfirmation != nil }
     private let listener: NWListener
     private let host: String
     private var connections = [PhonePipe]()
@@ -130,7 +138,7 @@ final class DirectServer {
     private(set) var invitation: String?
     private(set) var listening = false
     var connected: Bool { current != nil }
-    var paired: Bool { identity.approved != nil }
+    var paired: Bool { identity.phoneKey != nil }
     var onState: () -> Void = {}
     var onFailure: (String) -> Void = { _ in }
     var service: () -> String? = { nil }
@@ -143,15 +151,25 @@ final class DirectServer {
         let site:RelaySite?
         let remote:Bool
         let host:String
+        let pairing:Bool
         let listener:NWListener
-        init(identity:PeerIdentity,host:String,port:UInt16,site:RelaySite?,remote:Bool,
+        init(identity:PeerIdentity,host:String,port:UInt16,site:RelaySite?,remote:Bool,pairing:Bool=false,
              persist:(PeerIdentity) throws -> Void) throws {
             var next=identity
-            if site != nil && next.approved != nil && !remote {
-                try next.provisionRelay()
+            if let required=next.remoteSite {
+                guard remote && !pairing, required==site?.fingerprint, next.remoteApproved != nil, next.approved==nil else {
+                    throw Notice("此手机仅限原站点跨网连接，请选择已配对开启跨网")
+                }
+            }
+            if pairing {
+                guard remote, site != nil, host=="127.0.0.1", port==0 else { throw Notice("本版未配置跨网服务") }
+                guard next.phoneKey==nil else { throw Notice("已有配对，请直接连接或先确认解除配对") }
+            }
+            if pairing || site != nil && next.approved != nil && !remote {
+                try next.provisionRelay(firstPair:pairing)
                 if next.route != identity.route { try persist(next) }
             }
-            guard !remote || (next.approved != nil && site != nil && host == "127.0.0.1" && port == 0 &&
+            guard !remote || ((next.phoneKey != nil || pairing) && site != nil && host == "127.0.0.1" && port == 0 &&
                               next.route.flatMap({ Data(wire64:$0) })?.count == 32)
             else { throw Notice("请先同网配对，并检查跨网配置") }
             guard let address = IPv4Address(host), let number = NWEndpoint.Port(rawValue:port) else {
@@ -160,6 +178,7 @@ final class DirectServer {
             self.identity=next
             self.site=site
             self.remote=remote
+            self.pairing=pairing
             self.host=host
             let params = try next.parameters()
             params.requiredLocalEndpoint = .hostPort(host:.ipv4(address),port:number)
@@ -167,18 +186,21 @@ final class DirectServer {
             listener = try NWListener(using:params)
         }
     }
-    init(prepared:Prepared,persist:@escaping (PeerIdentity) async throws -> Void){
+    init(prepared:Prepared,confirm:@escaping (UUID)->Void = { _ in },persist:@escaping (PeerIdentity) async throws -> Void){
         identity=prepared.identity
         host=prepared.host
         relayOnly=prepared.remote
+        pairingMode=prepared.pairing
+        confirming=confirm
         site=prepared.site
         listener=prepared.listener
         self.persist=persist
     }
     convenience init(identity:PeerIdentity,host:String,port:UInt16,site:RelaySite? = nil,remote:Bool = false,
+                     pairing:Bool=false,confirm:@escaping (UUID)->Void = { _ in },
                      persist:@escaping (PeerIdentity) throws -> Void) throws {
-        let prepared=try Prepared(identity:identity,host:host,port:port,site:site,remote:remote,persist:persist)
-        self.init(prepared:prepared,persist:persist)
+        let prepared=try Prepared(identity:identity,host:host,port:port,site:site,remote:remote,pairing:pairing,persist:persist)
+        self.init(prepared:prepared,confirm:confirm,persist:persist)
     }
     nonisolated static func issue(_ error:Error) -> String {
         if let notice=error as? Notice { return notice.message }
@@ -198,7 +220,7 @@ final class DirectServer {
             MainActor.assumeIsolated {
                 guard let self, let source, !self.stopped, source === self.listener || source === self.auxiliary,
                       self.listening, !self.connected, self.pending == nil,
-                      self.paired || (!viaRelay && self.token != nil), self.connections.count < 3,
+                      self.paired || (self.recruiting==viaRelay && self.token != nil && self.now<self.expires && (!viaRelay || self.tunnel?.bridged==true)), self.connections.count < 3,
                       let pipe = try? PhonePipe(socket,server:self,remote:viaRelay)
                 else { socket.cancel(); return }
                 self.connections.append(pipe)
@@ -211,6 +233,7 @@ final class DirectServer {
                 switch state {
                 case .ready:
                     if source === self.listener { self.listening=true }
+                    if self.recruiting { self.onState(); return }
                     if viaRelay, self.tunnel == nil, let site=self.site,
                        let route=self.identity.route, let port=source.port {
                         let pipe=RelayTunnel(site,route:route,port:port)
@@ -285,16 +308,71 @@ final class DirectServer {
         RunLoop.main.add(timer, forMode: .common)
     }
     func invite() {
-        guard listening, !paired, pending == nil, let port = listener.port,
+        guard !relayOnly, listening, !paired, pending == nil, let port = listener.port,
               let secret = try? Data.randomBytes(16).wire64 else { return }
         expires = now + 90
         token = secret
         invitation = "sbk1:\(host):\(port.rawValue):\(identity.pin.wire64):\(secret)"
         onState()
     }
+    // 预置站点只在 M/P 都到齐时回 +。先自行会合并往返一次随机数，不依据等待时长猜测准入。
+    func checkAndInvite() {
+        guard recruiting, !stopped, listening, !checking, !approving,
+              let site, let route=identity.route, let port=listener.port else { return }
+        let check=RelayAdmission()
+        probe=check
+        endOffer()
+        relayStatus="正在核对线路登记"
+        check.run(site,route:route) { [weak self,weak check] error in
+            guard let self, let check, self.probe===check, !self.stopped else { return }
+            self.probe=nil
+            if let error { self.relayStatus=error; self.onState(); return }
+            // 让站点释放探测用的同名房间。准入依据为两路 + 及完整往返。
+            self.opening=Task { [weak self] in
+                try? await Task.sleep(for:.milliseconds(500))
+                guard let self, !Task.isCancelled, !self.stopped, self.recruiting else { return }
+                self.opening=nil
+                guard let secret=try? Data.randomBytes(16).wire64 else { self.cancelInvitation("无法生成配对码");return }
+                self.token=secret
+                self.expires=self.now+90
+                self.invitation="sbkr1:\(site.fingerprint):\(route):\(self.identity.pin.wire64):\(secret)"
+                let pipe=RelayTunnel(site,route:route,port:port)
+                self.tunnel=pipe
+                pipe.recruitmentFailed = { [weak self,weak pipe] reason in
+                    guard let self, let pipe, self.tunnel===pipe, self.recruiting else { return }
+                    self.cancelInvitation(reason)
+                }
+                pipe.status = { [weak self,weak pipe] label in
+                    guard let self, let pipe, self.tunnel===pipe else { return }
+                    self.relayStatus=label
+                    self.onState()
+                }
+                pipe.open()
+            }
+            self.onState()
+        }
+        onState()
+    }
+    private func endOffer(){
+        clearInvitation()
+        pending=nil; code=nil; awaitingConfirmation=nil
+        approval?.cancel();approval=nil
+        tunnel?.stop();tunnel=nil
+        for pipe in connections { pipe.close() }
+    }
+    func cancelInvitation(_ reason:String="已取消配对，本次配对码已失效") {
+        guard recruiting else { return }
+        probe?.stop();probe=nil
+        opening?.cancel();opening=nil
+        endOffer()
+        relayStatus=reason
+        onState()
+    }
     private func clearInvitation() { token = nil; invitation = nil }
     private func tick() {
-        if token != nil && now >= expires { clearInvitation(); onState() }
+        if recruiting && (token != nil || pending != nil) && now >= expires {
+            cancelInvitation("配对已超时，请重新生成配对码")
+        } else if token != nil && now >= expires { clearInvitation(); onState() }
         for pipe in connections where pipe.deadline <= now { pipe.close() }
     }
     fileprivate func receive(_ frame: PhoneFrame, from pipe: PhonePipe) {
@@ -305,13 +383,23 @@ final class DirectServer {
             if !onFrame(frame) { pipe.close() }
             return
         }
+        if recruiting, pending?.0 === pipe, let staged=awaitingConfirmation, let grant=staged.grant {
+            guard f==["ping"], frame.body.isEmpty, now < expires, service() != nil else { pipe.close(); return }
+            confirming(grant)
+            identity=staged
+            awaitingConfirmation=nil
+            pending=nil
+            code=nil
+            activate(pipe,acknowledge:true)
+            return
+        }
         guard current == nil, pending == nil, frame.body.isEmpty,
             (paired ? f.count == 3 && f[0]=="auth" : f.count == 4 && f[0]=="pair" && f[3]==token && now<expires),
             let point = Data(wire64: f[1]), point.count == 65,
             let sig = Data(wire64: f[2]), identity.verifies(point, sig, challenge: pipe.nonce)
             else { pipe.close(); return }
         if paired {
-            guard identity.approved == point else { pipe.close(); return }
+            guard identity.phoneKey == point else { pipe.close(); return }
             activate(pipe)
         } else {
             clearInvitation()
@@ -324,11 +412,15 @@ final class DirectServer {
         }
     }
     func decide(allow: Bool) {
-        guard approval == nil, let (pipe,point) = pending else { return }
+        guard !approving, let (pipe,point) = pending else { return }
         guard allow && now < pipe.deadline && service() != nil else { pipe.close(); return }
         var next = identity
-        next.approved = point
-        do { if site != nil { try next.provisionRelay() } }
+        if recruiting {
+            next.remoteSite=site?.fingerprint
+            next.remoteApproved=point
+            next.grant=UUID()
+        } else { next.approved=point }
+        do { if site != nil && !recruiting { try next.provisionRelay() } }
         catch { pipe.close(); onFailure("无法生成跨网线路，请重新配对"); return }
         approval = Task { [weak self, weak pipe] in
             guard let self, let pipe, !Task.isCancelled, self.pending?.0 === pipe else { return }
@@ -342,6 +434,13 @@ final class DirectServer {
             }
             guard !Task.isCancelled, self.listening, self.pending?.0 === pipe else { return }
             self.approval = nil
+            if self.recruiting {
+                guard self.now < pipe.deadline, let name=self.service() else { pipe.close();return }
+                self.awaitingConfirmation=next
+                pipe.send("ready " + name,Data("VR1".utf8))
+                self.onState()
+                return
+            }
             self.identity = next
             self.pending = nil
             self.code = nil
@@ -352,7 +451,7 @@ final class DirectServer {
         }
         onState()
     }
-    private func activate(_ pipe: PhonePipe) {
+    private func activate(_ pipe: PhonePipe,acknowledge:Bool=false) {
         guard current == nil, !stopped, let name = service() else { pipe.close(); return }
         current = pipe
         if pipe.remote { tunnel?.authenticated() }
@@ -361,7 +460,8 @@ final class DirectServer {
         // 附体只发给身份验证通过的同网对端。旧客户端忽略附体。
         var extras = "VR1"
         if !remote, let site, let route = identity.route { extras += " " + site.fingerprint + " " + route }
-        pipe.send("ready " + name,Data(extras.utf8))
+        if acknowledge { pipe.send("pong") }
+        else { pipe.send("ready " + name,Data(extras.utf8)) }
         onState()
     }
     func send(_ line: String, body: Data = Data()) { current?.send(line,body) }
@@ -370,11 +470,16 @@ final class DirectServer {
         if current === pipe { current = nil; onDisconnect(); onState() }
         if pending?.0 === pipe {
             approval?.cancel();approval=nil
-            pending = nil; code = nil; onState()
+            pending = nil; code = nil; awaitingConfirmation=nil
+            if recruiting && !stopped { cancelInvitation("本次配对未完成，请重新生成配对码") }
+            else { onState() }
         }
     }
     func stop() {
         stopped=true
+        probe?.stop();probe=nil
+        opening?.cancel();opening=nil
+        awaitingConfirmation=nil
         approval?.cancel();approval=nil
         disableBackup()
         timer?.invalidate()
@@ -436,6 +541,84 @@ struct RelaySite: Sendable {
     }
 }
 
+// 仅未配对的专用线路可以自会合。随机探测材料到此为止，不走设备协议。
+@MainActor
+private final class RelayAdmission {
+    private var clients=[NWConnection]()
+    private var timer:Task<Void,Never>?
+    private var completion:((String?)->Void)?
+    private var joined=0
+    func run(_ site:RelaySite,route:String,completion:@escaping (String?)->Void) {
+        self.completion=completion
+        timer=Task { [weak self] in
+            try? await Task.sleep(for:.seconds(15))
+            if !Task.isCancelled { self?.finish("核对超时，请检查站点后重试") }
+        }
+        for role in ["M","P"] {
+            let client=site.connect()
+            clients.append(client)
+            let greeting=Data("VR1 \(role) \(route)\n".utf8)
+            client.stateUpdateHandler={ [weak self,weak client] state in
+                MainActor.assumeIsolated {
+                    guard let self, let client, self.completion != nil else { return }
+                    switch state {
+                    case .ready:
+                        self.send(greeting,via:client)
+                        self.read(client,count:1) { [weak self] data in
+                            guard let self else { return }
+                            if data==Data([45]) { self.finish("线路未登记，请核对线路指纹");return }
+                            guard data==Data([43]) else { self.finish();return }
+                            self.joined+=1
+                            if self.joined==2 { self.echo() }
+                        }
+                    case .failed,.cancelled,.waiting: self.finish()
+                    default: break
+                    }
+                }
+            }
+            client.start(queue:.main)
+        }
+    }
+    private func send(_ data:Data,via client:NWConnection) {
+        client.send(content:data,completion:.contentProcessed { [weak self] error in
+            MainActor.assumeIsolated { if error != nil { self?.finish() } }
+        })
+    }
+    private func read(_ client:NWConnection,count:Int,receive:@escaping @MainActor (Data)->Void) {
+        client.receive(minimumIncompleteLength:count,maximumLength:count) { [weak self] data,_,_,error in
+            MainActor.assumeIsolated {
+                guard let self, self.completion != nil else { return }
+                guard error==nil, let data, data.count==count else { self.finish(); return }
+                receive(data)
+            }
+        }
+    }
+    private func echo(){
+        guard let nonce=try? Data.randomBytes(24) else { finish();return }
+        let first=clients[0], second=clients[1]
+        send(nonce,via:first)
+        read(second,count:nonce.count) { [weak self] bytes in
+            guard let self else { return }
+            guard bytes==nonce else { self.finish();return }
+            self.send(bytes,via:second)
+            self.read(first,count:nonce.count) { [weak self] echoed in
+                self?.finish(echoed==nonce ? nil : "线路核对未通过，请重试")
+            }
+        }
+    }
+    private func finish(_ reason:String?="未能核对线路，请检查站点与网络后重试"){
+        let callback=completion
+        stop()
+        callback?(reason)
+    }
+    func stop(){
+        completion=nil
+        timer?.cancel();timer=nil
+        for client in clients { client.stateUpdateHandler=nil;client.cancel() }
+        clients.removeAll()
+    }
+}
+
 // 每次只保留一条外层 TLS 与一条回环管道，逐块等写完再读，不缓存或重放会话数据。
 @MainActor
 private final class RelayTunnel {
@@ -447,6 +630,8 @@ private final class RelayTunnel {
     private var timer:Task<Void,Never>?
     private var backoff = 1
     private var waitingSince:TimeInterval?
+    var recruitmentFailed:((String)->Void)?
+    var bridged:Bool { inner != nil }
     var status:(String)->Void = { _ in }
     init(_ site:RelaySite,route:String,port:NWEndpoint.Port) {
         self.site = site
@@ -499,7 +684,7 @@ private final class RelayTunnel {
                     return
                 }
                 self.waitingSince=nil
-                self.deadline(connection,seconds:10)
+                self.deadline(connection,seconds:self.recruitmentFailed == nil ? 10 : 95)
                 let local = NWConnection(host:"127.0.0.1",port:self.port,using:.tcp)
                 self.inner = local
                 self.status("正在核对手机身份")
@@ -510,6 +695,7 @@ private final class RelayTunnel {
         }
     }
     func authenticated() {
+        recruitmentFailed=nil
         backoff = 1
         timer?.cancel()
         timer = nil
@@ -532,6 +718,11 @@ private final class RelayTunnel {
     }
     private func retry(_ connection:NWConnection,renew:Bool=false,denied:Bool=false) {
         guard outer === connection else { return }
+        if !renew, let recruitmentFailed {
+            stop()
+            recruitmentFailed(denied ? "线路未登记，请核对线路指纹" : "连接中断，请重新生成配对码")
+            return
+        }
         stop()
         let seconds = renew ? 1 : backoff
         backoff = renew ? 1 : min(seconds * 2,16)

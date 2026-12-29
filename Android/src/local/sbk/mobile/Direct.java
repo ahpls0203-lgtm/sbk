@@ -33,8 +33,14 @@ final class Direct implements Link {
     Direct(Identity identity,Executor ui) { this(identity,ui,null); }
     Direct(Identity identity,Executor ui,Wire.RelaySite site) {
         this.site=site;
-        if(site!=null && !identity.saved().isEmpty()) routeId=site.offered(identity.relay());
         this.identity=identity;
+        if(relayOnly()){
+            route=RELAY;
+            try {
+                Wire.Peer saved=new Wire.Peer(identity.saved(),false);
+                if(site!=null && site.fingerprint.equals(saved.sitePin)) routeId=saved.relayRoute;
+            } catch(IOException ignored){ /* 无效的跨网记录只能解除，不能转为同网。 */ }
+        } else if(site!=null && !identity.saved().isEmpty()) routeId=site.offered(identity.relay());
         this.ui=ui;
         state=identity.saved().isEmpty()?Status.UNPAIRED:Status.OFFLINE;
     }
@@ -43,12 +49,17 @@ final class Direct implements Link {
     public Engine engine(){ return state==Status.READY ? engine : Engine.UNKNOWN; }
     String detail(){ return detail; }
     boolean paired(){return !identity.saved().isEmpty();}
+    boolean relayOnly(){return identity.saved().startsWith("sbkr1:");}
     String binding(){return identity.saved();}
-    String route(){return route;}
+    String route(){
+        Session current=active;
+        return current!=null && current.peer.relayOnly() ? RELAY:route;
+    }
     boolean canRelay(){ return paired() && !routeId.isEmpty() && site!=null; }
     boolean hasSite(){ return site!=null; }
     public boolean voiceOnly(){
         Session connection=active;
+        if(connection!=null && connection.peer.relayOnly()) return true;
         if(AUTO.equals(route)) return connection==null || !connection.remote.isEmpty();
         return !route.isEmpty();
     }
@@ -63,7 +74,7 @@ final class Direct implements Link {
         return true;
     }
     boolean route(String destination){
-        if(closed || active!=null || !paired() || destination==null ||
+        if(closed || active!=null || !paired() || relayOnly() || destination==null ||
                 ((RELAY.equals(destination) || AUTO.equals(destination)) ? !canRelay() : !destination.isEmpty() && !Wire.validRoute(destination))) return false;
         route=destination;
         return true;
@@ -81,7 +92,13 @@ final class Direct implements Link {
         Wire.Peer peer;
         try { peer=new Wire.Peer(pair?invitation:identity.saved(),pair); }
         catch(IOException bad){ change(state,pair?"配对码无效，请重新扫描":"地址无效，请解除后重新配对"); return; }
-        connect(peer,pair || AUTO.equals(route)?"":route);
+        if(peer.relayOnly()){
+            if(site==null || !site.fingerprint.equals(peer.sitePin)){
+                change(state,site==null?"本版未配置跨网服务":"配对码与本版预置站点不匹配");
+                return;
+            }
+            connect(peer,RELAY);
+        } else connect(peer,pair || AUTO.equals(route)?"":route);
     }
     private void connect(Wire.Peer peer,String destination){
         Session fresh=new Session(peer,destination);
@@ -122,7 +139,7 @@ final class Direct implements Link {
         private final boolean tryLocal;
         private final String rendezvous;
         Session(Wire.Peer peer,String remote){
-            this.peer=peer;this.remote=remote;rendezvous=routeId;
+            this.peer=peer;this.remote=remote;rendezvous=peer.relayOnly()?peer.relayRoute:routeId;
             tryLocal=remote.isEmpty() && AUTO.equals(route) && peer.token.isEmpty();
         }
         private InetSocketAddress destination(){
@@ -147,7 +164,11 @@ final class Direct implements Link {
             boolean pairing=!peer.token.isEmpty();
             String failure=pairing?"配对未完成，请检查连接或刷新配对码":"无法连接，请检查同网、Mac 开关与配对";
             try {
-                KeyPair key=identity.key(pairing);
+                KeyPair key;
+                synchronized(identity){
+                    if(ended || active!=this) return;
+                    key=identity.key(pairing);
+                }
                 if(ended) return;
                 boolean relay=RELAY.equals(remote);
                 if(relay) failure="跨网连接未完成，请确认 Mac 已开启跨网备用或跨网连接";
@@ -183,6 +204,7 @@ final class Direct implements Link {
                             failure="Mac 未允许配对或确认已超时，请刷新配对码";
                             String code=reply.fields[1];
                             notifyCurrent(()->change(Status.CONNECTING,"请在 Mac 上核对 "+code+" 并允许配对"));
+                            if(outer!=null) outer.setSoTimeout(95000);
                             channel.setSoTimeout(95000);
                             reply=new Wire(in);
                         }
@@ -191,12 +213,24 @@ final class Direct implements Link {
                         Engine negotiated=Engine.valueOf(reply.fields[1]);
                         String header=reply.text();
                         intentEnabled=header.equals("VR1") || header.startsWith("VR1 ");
+                        if(pairing && peer.relayOnly()){
+                            if(!intentEnabled || ended) throw new IOException();
+                            // 首次跨网批准后用已有心跳完成存活确认。没有确认就不落配对信息。
+                            out.write(Wire.packet("ping",null));
+                            channel.setSoTimeout(10000);
+                            Wire ack=new Wire(in);
+                            if(!ack.matches("pong",1) || ack.body.length!=0 || ended) throw new IOException();
+                        }
+                        if(outer!=null) outer.setSoTimeout(7000);
                         channel.setSoTimeout(7000);
                         lastRead=System.nanoTime();
                         pump=new Thread(()->write(out),"voicepen-writer");
                         pump.start();
                         notifyCurrent(()->{
-                            if(pairing) identity.remember(peer.saved());
+                            if(pairing){
+                                identity.remember(peer.saved());
+                                if(peer.relayOnly()){ route=RELAY; routeId=peer.relayRoute; }
+                            }
                             if(remote.isEmpty() && site!=null){
                                 routeId=site.offered(header);
                                 identity.relay(routeId.isEmpty()?"":header);

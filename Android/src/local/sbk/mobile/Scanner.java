@@ -137,7 +137,7 @@ final class Scanner implements TextureView.SurfaceTextureListener {
             for(int row=0;row<h;row++){buf.position(row*stride);buf.get(bytes,row*w,w);}
             LuminanceSource y=new PlanarYUVLuminanceSource(bytes,w,h,0,0,w,h,false);
             String code=decoder.decode(new BinaryBitmap(new HybridBinarizer(y))).getText();
-            if(code!=null && code.startsWith("sbk1:") && code.length()<160) finish(code);
+            if(Wire.validInvitation(code)) finish(code);
         } catch(ReaderException ignored){ }
         catch(RuntimeException ex){finish(null);}
         finally {decoder.reset();}

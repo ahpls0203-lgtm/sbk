@@ -40,8 +40,14 @@ struct PeerIdentity: Codable, Sendable {
     var approved: Data?
     // 只作中继相遇标识。撤销配对时与本应用的对端身份一并删除。
     var route:String?
-    mutating func provisionRelay() throws {
-        guard approved != nil else { throw Notice("请先同网配对") }
+    // 跨网首配只授权预置站点，不能改作同网控制。钥匙串写入本身不代表提交成功。
+    var remoteSite:String?
+    var remoteApproved:Data?
+    var phoneKey:Data? { remoteSite == nil ? approved : remoteApproved }
+    var grant:UUID?
+    private static let grantKey="VoicePenConfirmedRemotePair"
+    mutating func provisionRelay(firstPair:Bool=false) throws {
+        guard approved != nil || firstPair else { throw Notice("请先同网配对") }
         if route == nil { route = try Data.randomBytes(32).wire64 }
         guard let route, Data(wire64:route)?.count == 32 else { throw Notice("线路已失效，请重新配对") }
     }
@@ -123,7 +129,20 @@ struct PeerIdentity: Codable, Sendable {
         }
         guard let data = result as? Data, let identity = try? JSONDecoder().decode(Self.self, from:data)
         else { throw Notice("配对身份无法读取，原记录已保留") }
-        return identity
+        var loaded=identity
+        loaded.validateGrant(UserDefaults.standard.string(forKey:grantKey))
+        return loaded
+    }
+    mutating func validateGrant(_ marker:String?) {
+        if remoteSite != nil && (grant == nil || marker != grant?.uuidString) {
+            remoteApproved=nil
+            grant=nil
+            remoteSite=nil
+        }
+    }
+    // 无秘密的提交号只在主线程复核仍为同一批准操作且收到对端确认时更新。
+    static func confirm(_ grant:UUID) {
+        UserDefaults.standard.set(grant.uuidString,forKey:grantKey)
     }
     func save() throws {
         VaultLane.lock.lock()
@@ -146,5 +165,6 @@ struct PeerIdentity: Codable, Sendable {
         try Task.checkCancellation()
         let code = SecItemDelete(query as CFDictionary)
         guard code == errSecSuccess || code == errSecItemNotFound else { throw Notice("未能移除配对身份，请重试") }
+        UserDefaults.standard.removeObject(forKey:grantKey)
     }
 }

@@ -49,6 +49,25 @@ final class Loop implements Direct.Identity,Link.Events {
     static void check(boolean ok){ if(!ok) throw new AssertionError(); }
     static String id(){return UUID.randomUUID().toString();}
     static void checkJoin() throws IOException {
+        String field=Wire.encode(new byte[32]);
+        String saved="sbkr1:"+field+":"+field+":"+field;
+        String code=saved+":"+Wire.encode(new byte[16]);
+        check(code.length()==160 && Wire.validInvitation(code) && !Wire.validInvitation(saved));
+        check(!Wire.validInvitation(code+":443") && !Wire.validInvitation(code.replace(field,"example.org")));
+        Wire.Peer peer=new Wire.Peer(code,true);
+        check(peer.relayOnly() && peer.address==null && peer.saved().equals(saved));
+        check(new Wire.Peer(saved,false).token.isEmpty());
+        try { Wire.socket(peer); throw new AssertionError("跨网首配不能绕开外层连接"); }
+        catch(IOException expected){ }
+        catch(GeneralSecurityException wrong){ throw new AssertionError(wrong); }
+        Loop isolated=new Loop();
+        isolated.link.connect(code);
+        check(isolated.link.status()==Link.Status.UNPAIRED && isolated.saved().isEmpty() && isolated.pair==null);
+        isolated.address=saved;
+        Direct restored=new Direct(isolated,Runnable::run);
+        check(restored.voiceOnly() && Direct.RELAY.equals(restored.route()) &&
+              !restored.route("") && !restored.route("example.org:38919"));
+        isolated.ui.shutdownNow();
         Wire.RelaySite.acceptJoin('+');
         try { Wire.RelaySite.acceptJoin('-'); throw new AssertionError("线路未登记仍进入内层"); }
         catch(Wire.RelaySite.Unregistered expected) { }

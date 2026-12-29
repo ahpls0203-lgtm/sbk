@@ -15,6 +15,11 @@ final class PhonePane: NSObject, NSWindowDelegate {
     private let site = RelaySite.bundled()
     private var suspended:(remote:Bool,pairing:Data,backup:Bool)?
     private var window: NSWindow?
+    private var sharedWindow:NSWindow?
+    private var pairingSetup=false
+    private var manualEntry=false
+    private var existingPhone=false
+    private struct ExistingDevice:Error {}
     private var host = ""
     private var exportNotice:UUID?
     private var status = "" { didSet { exportNotice=nil } }
@@ -139,6 +144,8 @@ final class PhonePane: NSObject, NSWindowDelegate {
         return hosts
     }
     func show() {
+        if pairingSetup && isOn && server?.paired != true, raiseSharedWindow() { return }
+        closeShare()
         if window == nil {
             let w = NSWindow(contentRect:NSMakeRect(0,0,398,466),styleMask:[.titled,.closable,.fullSizeContentView],
                              backing:.buffered,defer:false)
@@ -158,8 +165,53 @@ final class PhonePane: NSObject, NSWindowDelegate {
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate()
     }
+    private static let largePage=NSSize(width:552,height:660)
+    private static let smallPage=NSSize(width:410,height:486)
+    // 用系统可用区扣除标题栏。小屏沿用原来可操作的紧凑版。
+    private static func sharedSize(on screen:NSScreen?) -> NSSize {
+        guard let screen else { return smallPage }
+        let area=NSWindow.contentRect(forFrameRect:screen.visibleFrame,styleMask:[.titled,.closable]).size
+        if area.width>=largePage.width && area.height>=largePage.height { return largePage }
+        return NSSize(width:min(area.width,smallPage.width),height:min(area.height,smallPage.height))
+    }
+    func windowDidChangeScreen(_ notification:Notification){
+        guard let w=notification.object as? NSWindow, w===sharedWindow, let screen=w.screen else { return }
+        let size=Self.sharedSize(on:screen)
+        guard w.contentView?.bounds.size != size else { return }
+        w.setContentSize(size)
+        w.setFrame(w.constrainFrameRect(w.frame,to:screen),display:true)
+        refreshShare()
+    }
+    func showRemotePairing(){
+        guard session.allowed(), !session.blocked, !session.running, !raiseSharedWindow() else { return }
+        // 准备页与原地址/设置窗完全分开。只有下一步主动点击，才在这里展示限时邀请。
+        let size=Self.sharedSize(on:NSScreen.main)
+        let w=NSWindow(contentRect:NSRect(origin:.zero,size:size),styleMask:[.titled,.closable],backing:.buffered,defer:false)
+        sharedWindow=w
+        pairingSetup = !isOn
+        w.delegate=self
+        w.title=InstanceGate.displayName+" · 跨网配对"
+        w.isReleasedWhenClosed=false
+        w.isRestorable=false
+        w.sharingType = .readOnly
+        w.center()
+        if pairingSetup { window?.orderOut(nil);status="" }
+        refreshShare()
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        if pairingSetup && site != nil { connect(remote:true,pairing:true) }
+    }
+    func raiseSharedWindow() -> Bool {
+        guard let sharedWindow, !session.blocked, session.allowed() else { return false }
+        sharedWindow.makeKeyAndOrderFront(nil)
+        return true
+    }
     func windowWillClose(_ notification: Notification) {
-        if server?.paired == false || (preparing != nil && !removing) { stop() }
+        if let w=notification.object as? NSWindow, w===sharedWindow {
+            dismissShare()
+            return
+        }
+        if !pairingSetup && (server?.paired == false || (preparing != nil && !removing)) { stop() }
         window?.contentView = nil
     }
     func suspend() {
@@ -167,6 +219,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
         stop()
     }
     func locked() {
+        closeShare()
         if preparing != nil { stop();return }
         guard let server else { return }
         let approved=server.pairing, backup=server.backup
@@ -178,7 +231,8 @@ final class PhonePane: NSObject, NSWindowDelegate {
         suspended = nil
         connect(remote:saved.remote,restoring:saved.pairing,backup:saved.backup)
     }
-    func stop() {
+    func stop(keepSetup:Bool=false) {
+        if !keepSetup { closeShare() }
         exportPanel?.cancel(nil)
         exportPanel=nil
         preparing?.cancel()
@@ -195,9 +249,10 @@ final class PhonePane: NSObject, NSWindowDelegate {
         if window?.isVisible == true { draw() }
         didChange()
     }
-    private func connect(remote:Bool = false,restoring:Data? = nil,backup:Bool = false) {
+    private func connect(remote:Bool = false,restoring:Data? = nil,backup:Bool = false,pairing:Bool=false) {
         guard session.allowed(), !session.blocked, !session.running, !isOn, remote || !host.isEmpty else { return }
         if let issue=session.cloudHint, restoring == nil { status=issue;draw();return }
+        existingPhone=false
         let address=remote ? "127.0.0.1" : host
         let number:UInt16=remote ? 0 : port
         let site=self.site
@@ -206,16 +261,17 @@ final class PhonePane: NSObject, NSWindowDelegate {
             do {
                 let prepared=try await PeerIdentity.background {
                     // 只有用户主动开启同网时才允许系统询问。恢复时核对同一份已批准身份。
-                    let identity=try PeerIdentity.load(resuming:remote || restoring != nil)
+                    let identity=try PeerIdentity.load(resuming:remote && !pairing || restoring != nil)
+                    if pairing && identity.phoneKey != nil { throw ExistingDevice() }
                     if let restoring {
-                        guard let approved=identity.approved, restoring == identity.pin + approved,
+                        guard let approved=identity.phoneKey, restoring == identity.pin + approved,
                               site == nil || identity.route != nil else { throw Notice("配对已改变，请重新开启同网连接") }
                     }
                     if !remote && !Self.addresses().contains(address) {
                         throw Notice("所选地址已不可用，请重新选择")
                     }
                     return try DirectServer.Prepared(identity:identity,host:address,port:number,
-                        site:site,remote:remote,persist:{ try $0.save() })
+                        site:site,remote:remote,pairing:pairing,persist:{ try $0.save() })
                 }
                 guard let self, !Task.isCancelled else { return }
                 self.preparing=nil
@@ -227,7 +283,8 @@ final class PhonePane: NSObject, NSWindowDelegate {
             } catch {
                 guard let self, !Task.isCancelled else { return }
                 self.preparing=nil
-                self.status=DirectServer.issue(error)
+                self.existingPhone=error is ExistingDevice
+                self.status=self.existingPhone ? "" : DirectServer.issue(error)
                 self.draw()
                 self.didChange()
             }
@@ -236,7 +293,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
         didChange()
     }
     private func start(_ prepared:DirectServer.Prepared,backup:Bool) {
-        let server=DirectServer(prepared:prepared,persist:{ [weak self] identity in
+        let server=DirectServer(prepared:prepared,confirm:PeerIdentity.confirm,persist:{ [weak self] identity in
             guard let self, self.session.allowed(), !self.session.blocked else { throw CancellationError() }
             try await PeerIdentity.background { try identity.save() }
         })
@@ -251,12 +308,12 @@ final class PhonePane: NSObject, NSWindowDelegate {
             self.exportNotice=nil
             if self.server?.connected != true { self.pad.enabled = false }
             self.reveal = false
-            if self.window?.isVisible == true { self.draw() }
+            if self.sharedWindow != nil || self.window?.isVisible == true { self.draw() }
             self.didChange()
         }
         server.onFailure = { [weak self,weak server] error in
             guard let server, self?.server === server else { return }
-            self?.stop()
+            self?.stop(keepSetup:self?.pairingSetup == true)
             self?.status = error
             self?.draw()
         }
@@ -266,11 +323,23 @@ final class PhonePane: NSObject, NSWindowDelegate {
         draw()
         didChange()
     }
-    static func image(_ invitation: String) -> NSImage? {
+    static func image(_ invitation: String, side:Int?=nil) -> NSImage? {
         guard let filter = CIFilter(name:"CIQRCodeGenerator") else { return nil }
         filter.setValue(Data(invitation.utf8),forKey:"inputMessage")
         filter.setValue("M",forKey:"inputCorrectionLevel")
         guard let raw = filter.outputImage else { return nil }
+        if let side {
+            // 模块按整点放大，余量留白，四边在生成器原图之外再留至少四个模块。
+            let scale=side/(Int(raw.extent.width)+8)
+            guard scale>0 else { return nil }
+            let factor=CGFloat(scale*2)
+            let code=raw.transformed(by:CGAffineTransform(scaleX:factor,y:factor))
+            let margin=CGFloat(side)-code.extent.width/2
+            let bounds=CGRect(x:code.extent.minX-margin,y:code.extent.minY-margin,width:CGFloat(side*2),height:CGFloat(side*2))
+            let white=code.composited(over:CIImage(color:.white)).cropped(to:bounds)
+            guard let cg=CIContext().createCGImage(white,from:bounds) else { return nil }
+            return NSImage(cgImage:cg,size:NSMakeSize(CGFloat(side),CGFloat(side)))
+        }
         let extent = raw.extent.insetBy(dx:-4,dy:-4)
         let backed = raw.composited(over:CIImage(color:.white).cropped(to:extent))
         let qr = backed.transformed(by:CGAffineTransform(scaleX:8,y:8))
@@ -283,7 +352,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
         connect(remote:true)
     }
     @objc private func switchRoute() {
-        guard session.allowed(), let current = server, current.canRelay, !active, !session.running else { return }
+        guard session.allowed(), let current = server, current.canRelay, !current.remoteBound, !active, !session.running else { return }
         if !current.relayOnly {
             status=""
             current.setBackup(!current.backup)
@@ -301,11 +370,182 @@ final class PhonePane: NSObject, NSWindowDelegate {
         stop()
         connect()
     }
+    // 仅此窗口在用户点选后允许共享。窗口内只显示本轮配对信息，不展示常规设置。
+    static func pairingPage(invitation:String?,code:String?,saving:Bool=false,manual:Bool=false,
+                            compact:Bool=false,target:PhonePane?=nil) -> NSView {
+        let size=compact ? smallPage:largePage
+        let page=Flipped(frame:NSRect(origin:.zero,size:size))
+        func put(_ v:NSView,_ x:Double,_ y:Double,_ w:Double,_ h:Double){
+            v.frame=NSMakeRect(x,y,w,h)
+            page.addSubview(v)
+        }
+        func label(_ text:String,_ y:Double,_ height:Double,_ font:NSFont)->NSTextField {
+            let field=NSTextField(wrappingLabelWithString:text)
+            field.isSelectable=false
+            field.alignment = .center
+            field.font=font
+            put(field,24,y,size.width-48,height)
+            return field
+        }
+        func button(_ title:String,_ x:Double,_ action:Selector){
+            let v=NSButton(title:title,target:target,action:action)
+            v.isEnabled = !saving
+            put(v,x,compact ? 426:536,compact ? 142:176,compact ? 36:40)
+        }
+        if let code {
+            _=label("请核对手机上的六位数字",compact ? 104:148,40,.systemFont(ofSize:compact ? 21:24,weight:.semibold))
+            _=label(code,compact ? 172:232,compact ? 76:92,.monospacedDigitSystemFont(ofSize:compact ? 54:68,weight:.medium))
+            _=label(saving ? "正在确认连接，请保持两端在线" : "仅当本人手机上的数字完全一致时，\n才允许跨网听写。",
+                    compact ? 272:356,72,.systemFont(ofSize:compact ? 15:17))
+            button("拒绝",compact ? 57:92,#selector(no))
+            button("允许配对",compact ? 211:284,#selector(yes))
+        } else if let invitation {
+            _=label("跨网配对 · 90 秒内有效",20,32,.systemFont(ofSize:compact ? 18:20,weight:.semibold))
+            if manual {
+                _=label("在本人手机上完整输入下方配对码",compact ? 112:176,36,.systemFont(ofSize:compact ? 15:17))
+                let text=label(invitation,compact ? 164:236,compact ? 184:264,.monospacedSystemFont(ofSize:compact ? 17:20,weight:.regular))
+                text.lineBreakMode = .byCharWrapping
+            } else {
+                let qr=NSImageView()
+                let side=compact ? 324:512
+                qr.image=image(invitation,side:side)
+                qr.imageScaling = .scaleNone
+                put(qr,compact ? 43:20,compact ? 61:64,Double(side),Double(side))
+            }
+            _=label("仅限本人手机使用，请勿转发",compact ? 392:584,24,.systemFont(ofSize:13))
+            let y:Double=compact ? 426:612
+            put(NSButton(title:"取消",target:target,action:#selector(cancelPairing)),20,y,compact ? 104:160,36)
+            put(NSButton(title:manual ? "显示二维码":"手动输入",target:target,action:#selector(toggleEntry)),
+                compact ? 132:188,y,compact ? 142:176,36)
+            put(NSButton(title:"换一个码",target:target,action:#selector(checkRoute)),compact ? 282:372,y,compact ? 108:160,36)
+        } else {
+            let action=target?.pairingAction ?? .register
+            let step=action.content
+            _=label(step.0,compact ? 84:124,40,.systemFont(ofSize:compact ? 22:26,weight:.semibold))
+            _=label(step.1,compact ? 148:200,84,.systemFont(ofSize:compact ? 15:17))
+            let note=target?.pairingNote ?? ""
+            _=label(note,compact ? 236:296,64,.systemFont(ofSize:compact ? 14:16,weight:.medium))
+            func wide(_ title:String,_ y:Double,_ selector:Selector) {
+                put(NSButton(title:title,target:target,action:selector),compact ? 71:120,y,compact ? 268:312,compact ? 36:40)
+            }
+            let primary:Double=compact ? 352:452
+            switch action {
+            case .register:
+                wide("导出线路指纹…",compact ? 304:396,#selector(exportRoute))
+                wide("核对登记并显示配对码…",primary,#selector(checkRoute))
+            case .retry: wide("重新准备",primary,#selector(retryRemote))
+            case .existing:
+                if target?.pairingSetup == true || target?.server?.canRelay == true {
+                    wide("使用已配对手机开启跨网",primary,#selector(usePairedRelay))
+                }
+            case .occupied: wide("关闭原连接并准备配对",primary,#selector(replaceConnection))
+            case .checking: wide("取消核对",primary,#selector(cancelPairing))
+            default: break
+            }
+            wide(action == .preparing ? "取消准备" : action == .connected ? "完成" : "关闭",compact ? 420:528,#selector(dismissShare))
+        }
+        return page
+    }
+    private enum PairingAction {
+        case unavailable,occupied,existing,preparing,register,checking,connected,waiting,retry
+        var content:(String,String) {
+            switch self {
+            case .unavailable:return ("未配置跨网服务","此版本仍可使用同网配对。")
+            case .occupied:return ("已有连接正在使用","请先关闭原连接，再准备跨网配对。\n关闭连接不会解除原有配对。")
+            case .existing:return ("已有配对","使用原手机无需再扫码。换机请先在\n「连接手机」中确认解除配对。")
+            case .preparing:return ("正在准备跨网配对","系统可能要求授权访问配对身份。")
+            case .register:return ("跨网首次配对","首次请导出线路指纹，由站点管理员登记。\n仅与本人共享，下一步将显示限时配对码。")
+            case .checking:return ("正在核对线路登记","通过后将显示仅限本次使用的配对码。")
+            case .connected:return ("手机已连接","跨网仅听写。请在手机上点按开始。")
+            case .waiting:return ("已配对 · 等待手机","在手机设置里点「重新连接」，无需扫码。")
+            case .retry:return ("未能准备配对","请按提示处理后重试。")
+            }
+        }
+    }
+    private var pairingAction:PairingAction {
+        if site==nil { return .unavailable }
+        if !pairingSetup {
+            guard let server, server.paired else { return .occupied }
+            if server.relayOnly || server.backup { return server.remote && server.connected ? .connected:.waiting }
+            return .existing
+        }
+        if preparing != nil { return .preparing }
+        if let server {
+            if server.paired { return server.connected ? .connected : .waiting }
+            if !server.listening { return .preparing }
+            return server.checking ? .checking : .register
+        }
+        return existingPhone ? .existing : .retry
+    }
+    private var pairingNote:String {
+        guard pairingSetup else { return server?.relayStatus ?? "" }
+        if exportNotice != nil { return "线路指纹已保存" }
+        if pairingAction == .existing || pairingAction == .connected { return "" }
+        if !status.isEmpty { return status }
+        return server?.relayStatus ?? ""
+    }
+    private func closeShare(){
+        pairingSetup=false
+        manualEntry=false
+        sharedWindow?.delegate=nil
+        sharedWindow?.orderOut(nil)
+        sharedWindow?.contentView=nil
+        sharedWindow=nil
+    }
+    @objc private func dismissShare(){
+        let pending=pairingSetup && server?.paired != true
+        closeShare()
+        if pending { stop() }
+    }
+    @objc private func retryRemote(){
+        guard pairingSetup, sharedWindow?.isVisible==true, site != nil else { return }
+        connect(remote:true,pairing:true)
+    }
+    @objc private func usePairedRelay(){
+        guard sharedWindow?.isVisible==true, session.allowed(), !session.blocked, !session.running, !active else { return }
+        if pairingSetup { openRelay() }
+        else if let server, server.canRelay, !server.relayOnly { server.setBackup(true) }
+    }
+    @objc private func replaceConnection(){
+        guard !pairingSetup, session.allowed(), !session.blocked, !session.running, !active,
+              server?.paired != true, !removing, site != nil else { return }
+        stop()
+        showRemotePairing()
+    }
+    private func refreshShare(){
+        guard let w=sharedWindow, !session.blocked, session.allowed() else { return }
+        let scope=pairingSetup && server?.recruiting==true ? server:nil
+        if scope?.invitation==nil { manualEntry=false }
+        let size=w.contentRect(forFrameRect:w.frame).size
+        let page=Self.pairingPage(invitation:scope?.invitation,code:scope?.code,saving:scope?.approving==true,
+                                  manual:manualEntry,compact:size.width<Self.largePage.width || size.height<Self.largePage.height,target:self)
+        if size.width<page.frame.width || size.height<page.frame.height {
+            let scroll=NSScrollView(frame:NSRect(origin:.zero,size:size))
+            scroll.hasVerticalScroller=true
+            scroll.hasHorizontalScroller=size.width<page.frame.width
+            scroll.documentView=page
+            w.contentView=scroll
+        } else { w.contentView=page }
+    }
+    @objc private func toggleEntry(){
+        guard pairingSetup, server?.invitation != nil else { return }
+        manualEntry.toggle()
+        refreshShare()
+    }
+    @objc private func checkRoute(){
+        guard pairingSetup, sharedWindow?.isVisible==true, session.allowed(), !session.blocked,
+              !session.running, let server, server.recruiting, !server.checking,
+              !server.approving, server.listening else { return }
+        status=""
+        server.checkAndInvite()
+    }
+    @objc private func cancelPairing(){ server?.cancelInvitation() }
     @objc private func exportRoute(){
-        guard let window, window.isVisible, session.allowed(), !session.blocked,
+        guard let window=pairingSetup ? sharedWindow:window, window.isVisible, session.allowed(), !session.blocked,
               exportPanel == nil, let server, let digest=server.routeFingerprint else { return }
         let panel=NSSavePanel()
         exportPanel=panel
+        panel.sharingType = .none
         panel.allowedContentTypes=[.plainText]
         panel.nameFieldStringValue="言漾线路指纹.txt"
         panel.showsTagField=false
@@ -313,7 +553,8 @@ final class PhonePane: NSObject, NSWindowDelegate {
             guard let self, let panel, self.exportPanel === panel else { return }
             self.exportPanel=nil
             guard response == .OK, let url=panel.url, url.isFileURL, url.pathExtension.lowercased()=="txt",
-                  self.session.allowed(), !self.session.blocked, self.window?.isVisible==true,
+                  self.session.allowed(), !self.session.blocked, window.isVisible,
+                  window === (self.pairingSetup ? self.sharedWindow:self.window),
                   let server, self.server === server, server.routeFingerprint==digest else { return }
             do {
                 try server.writeRouteFingerprint(digest,to:url)
@@ -324,7 +565,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
                 DispatchQueue.main.asyncAfter(deadline:.now()+1.8) { [weak self,weak server] in
                     guard let self, let server, self.server === server, self.exportNotice==notice else { return }
                     self.exportNotice=nil
-                    if self.window?.isVisible==true { self.draw() }
+                    if self.sharedWindow != nil || self.window?.isVisible==true { self.draw() }
                 }
             } catch { self.status="无法保存线路指纹，请更换保存位置" }
             self.draw()
@@ -369,7 +610,8 @@ final class PhonePane: NSObject, NSWindowDelegate {
     }
     @objc private func keep() { confirming = false; draw() }
     private func draw() {
-        guard let window else { return }
+        refreshShare()
+        guard !pairingSetup, let window else { return }
         let page = Flipped(frame:NSMakeRect(0,0,398,466))
         window.contentView = page
         func put(_ view:NSView,_ x:Double,_ y:Double,_ width:Double,_ height:Double) {
@@ -467,7 +709,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
             if confirming {
                 button("取消",79,364,112,#selector(keep))
                 button("确认解除配对",199,364,124,#selector(forget))
-            } else if server?.canRelay == true {
+            } else if server?.canRelay == true && server?.remoteBound != true {
                 let control=server?.relayOnly == true ? "切换到同网" : (standby ? "关闭跨网备用" : "开启跨网备用")
                 button(control,58,364,140,#selector(switchRoute),!active && !session.running)
                 button("换机或解除配对",208,364,139,#selector(forget),!active)

@@ -164,7 +164,7 @@ public class MainActivity extends Activity implements Phone.UI {
         if(!reuse && link instanceof Direct){
             Direct direct=(Direct)link;
             SharedPreferences prefs=getPreferences(MODE_PRIVATE);
-            if(direct.paired() && direct.binding().equals(prefs.getString("routePeer",""))){
+            if(direct.paired() && !direct.relayOnly() && direct.binding().equals(prefs.getString("routePeer",""))){
                 if(prefs.getBoolean("useBackup",false)){
                     if(!direct.route(Direct.AUTO)) enableResume(false);
                 } else if(prefs.getBoolean("useRelay",false)){
@@ -548,7 +548,7 @@ public class MainActivity extends Activity implements Phone.UI {
         column.setOrientation(LinearLayout.VERTICAL);
         column.addView(text("可粘贴 Mac 显示的配对码。",14,true));
         EditText input=new EditText(this);
-        input.setHint("sbk1:…");
+        input.setHint("sbk1:…  /  sbkr1:…");
         input.setHintTextColor(home.glass.subtle());
         input.setBackgroundTintList(ColorStateList.valueOf(home.glass.primary()));
         input.setSingleLine(true);
@@ -557,10 +557,12 @@ public class MainActivity extends Activity implements Phone.UI {
         input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         input.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         input.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING|EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(160)});
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(256)});
         column.addView(input);
         row(column,action("取消",false,()->sheet.dismiss()),action("连接",true,()->{
-            String value=input.getText().toString().trim();input.setText("");
+            String value=input.getText().toString().trim();
+            if(!Wire.validInvitation(value)){input.setError("请检查完整配对码");return;}
+            input.setText("");
             sheet.dismiss();
             ((Direct)link).connect(value);
             settings();
@@ -683,10 +685,12 @@ public class MainActivity extends Activity implements Phone.UI {
         if(direct.paired()){
             statusText.setText(direct.routeName()+(direct.voiceOnly()?" · 仅听写":"")+" · "+statusText.getText());
             statusText.setPadding(0,0,0,dp(6));
-            row(pairing,action("连接线路",false,()->routes(direct,Wire.validRoute(direct.route()))));
+            if(!direct.relayOnly()) row(pairing,action("连接线路",false,()->routes(direct,Wire.validRoute(direct.route()))));
+            else pairing.addView(text("跨网配对仅用于听写。使用同网触控需解除后重新同网配对。",13,true));
         }
         switch(phone.status){
             case UNPAIRED:
+                if(direct.hasSite()) pairing.addView(text("异地首次连接请在 Mac 菜单选「跨网配对…」，双方核对数字后允许。",13,true));
                 row(pairing,action("扫描配对码",true,()->{sheet.dismiss();scan();}),action("手动输入",false,this::manual));
                 break;
             case CONNECTING:

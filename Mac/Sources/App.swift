@@ -147,6 +147,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         guard !terminating else { return false }
         if mode == .normal { _ = live }
+        if interactive, phone.raiseSharedWindow() { return false }
         switch mode.reopen(blocked:conflict != nil,busy:session.running || phone.active || closingDemo,showingDemo:demoOpen) {
         case .ignore: break
         case .notice: showConflict()
@@ -297,10 +298,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
             }
             menu.addItem(.separator())
             add(phone.title, #selector(showPhone), enabled: !demoOpen && (!session.running || phone.isOn))
+            add("跨网配对…", #selector(pairRemote), enabled:idle)
             add("设置…", #selector(showSettings), key: ",", enabled: idle)
         }
         menu.addItem(.separator())
         add("退出 " + InstanceGate.displayName, #selector(quit), key: "q")
+    }
+    @objc private func pairRemote() {
+        guard interactive, !session.running, !demoOpen else { return }
+        phone.showRemotePairing()
     }
     @objc private func showPhone() {
         guard interactive else { return }

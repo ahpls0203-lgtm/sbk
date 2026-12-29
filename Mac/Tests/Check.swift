@@ -128,6 +128,22 @@ enum Check {
         }
         try require((9...11).contains(HUD.shakeOffset(at:0.035)) && HUD.shakeOffset(at:0.105) < -6 &&
                     HUD.shakeOffset(at:0.35) == 0 && HUD.shakeOffset(at:1) == 0, "有稿未直写提示短震并归位")
+        var candidate=try PeerIdentity()
+        try candidate.provisionRelay(firstPair:true)
+        let savedRoute=candidate.route
+        try candidate.provisionRelay(firstPair:true)
+        let marker=UUID()
+        candidate.grant=marker
+        candidate.remoteApproved=Data(repeating:1,count:65)
+        candidate.remoteSite=Data(repeating:2,count:32).wire64
+        let encoded=try JSONEncoder().encode(candidate)
+        struct LegacyPeer:Decodable { let approved:Data? }
+        let legacy=try JSONDecoder().decode(LegacyPeer.self,from:encoded)
+        var latePeer=try JSONDecoder().decode(PeerIdentity.self,from:encoded)
+        latePeer.validateGrant(UUID().uuidString)
+        candidate.validateGrant(marker.uuidString)
+        try require(savedRoute != nil && savedRoute == latePeer.route && latePeer.phoneKey == nil &&
+                    candidate.phoneKey != nil && legacy.approved == nil,"跨网登记线路稳定、迟到保存无权限、旧版不授予同网身份")
         try require(DirectServer.fingerprint(String(repeating:"A",count:43)) ==
                     "0f007385b6f9d4b7eeb2748605afe1a984a0a3bfa3f014d09e2a784ce9e5cd1a" &&
                     DirectServer.fingerprint("非线路") == nil, "线路指纹只计算原始 ASCII 串")

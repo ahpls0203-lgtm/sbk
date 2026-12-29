@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.23</string>
+	<string>0.3.24</string>
 	<key>CFBundleVersion</key>
-	<string>33</string>
+	<string>34</string>
 	<key>VoicePenOwnsLock</key>
 	<true/>
 	<key>LSMinimumSystemVersion</key>
