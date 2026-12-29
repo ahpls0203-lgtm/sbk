@@ -148,7 +148,7 @@ public final class Bubble extends Service implements Phone.UI {
     private final Rect travel=new Rect();
     // travel 始终按全键计算。只改变覆盖窗口的实际宽度，不占用系统返回手势。
     private int fullWidth,railWidth;
-    private float tucked;
+    private float tucked,openingFrom;
     private boolean leftEdge,openingRail;
     private ValueAnimator folding;
     private boolean exploring(){
@@ -166,7 +166,9 @@ public final class Bubble extends Service implements Phone.UI {
     };
     private void armEdge(){
         ui.removeCallbacks(tuck);
-        if(tucked==0 && idleEdge()) ui.postDelayed(tuck,3000);
+        // 从松手或取消计时，展开尾段与等待并行。长按时由 idleEdge 禁止计时。
+        if((tucked==0 || openingRail && folding!=null && folding.isRunning()) && idleEdge())
+            ui.postDelayed(tuck,3000);
     }
     private void stopFold(){
         ui.removeCallbacks(tuck);
@@ -192,8 +194,11 @@ public final class Bubble extends Service implements Phone.UI {
             return;
         }
         openingRail=!close;
+        openingFrom=close?0:tucked;
         folding=ValueAnimator.ofFloat(tucked,end);
-        folding.setDuration(close?230:130);
+        // 由玻璃每段的贴附和回流曲线控制速度。点在收拢途中，从当前截面折返。
+        folding.setInterpolator(null);
+        folding.setDuration(close?352:Math.max(64,Math.round(208*tucked)));
         folding.addUpdateListener(a->{
             if(folding!=a || running!=this) return;
             tucked=(float)a.getAnimatedValue();
@@ -250,7 +255,7 @@ public final class Bubble extends Service implements Phone.UI {
         }
         return true;
     }
-    private float startX,startY;
+    private float startX,startY,pressX,pressY;
     private int initialX,initialY;
     private boolean moved,intercepted;
     private ValueAnimator snap;
@@ -409,16 +414,22 @@ public final class Bubble extends Service implements Phone.UI {
                     boolean live=phone.receiving();
                     boolean flash=cue!=null && elapsed<(cue==Phone.Cue.VERIFIED?940:1400);
                     if(live) motion.frame(now,reduced);
-                    // 将同一枚圆肩玻璃平移到屏外。仅露出约 6dp，内侧弧面与高光连续。
-                    float inset=fullWidth*.5f*(1-tucked)+glass.d(6-Glass.SIDE_RADIUS)*tucked;
-                    float center=leftEdge?inset:getWidth()-inset;
+                    // 只在靠近安全边时偏移玻璃，拖到屏中仍跟手居中。触摸区不跟光学重心偏移。
+                    int gap=Math.min(layout.x-travel.left,travel.right+fullWidth-layout.width-layout.x);
+                    boolean left=layout.x<travel.exactCenterX();
+                    float inset=glass.dock(tucked,openingFrom,left,Math.max(0,gap),getWidth(),travel.width());
+                    float center=left?inset:getWidth()-inset;
+                    if(isPressed()){
+                        float relative=(pressX-layout.x-center)/glass.d(2*Glass.SIDE_RADIUS);
+                        glass.sideLight(pressY/getHeight(),.5f-relative/(float)Math.sqrt(1+4*relative*relative));
+                    }
                     canvas.save();
                     canvas.clipRect(0,0,getWidth(),getHeight());
                     glass.liquid(canvas,center,getHeight()/2f,glass.d(Glass.SIDE_RADIUS),true,isPressed(),
                             live?motion:null,phone.busy() || phone.mode==Phone.Mode.RECORDING&&!live,
                             flash?cue:null,elapsed,reduced);
                     if(!phone.ready() && !flash){
-                        float x=leftEdge?Math.max(glass.d(3),center):Math.min(getWidth()-glass.d(3),center);
+                        float x=left?Math.max(glass.d(3),center):Math.min(getWidth()-glass.d(3),center);
                         float y=getHeight()/2f;
                         canvas.scale(1-.58f*tucked,1-.58f*tucked,x,y);
                         standby.setColor(0xc0573812);
@@ -445,7 +456,7 @@ public final class Bubble extends Service implements Phone.UI {
                 }
                 phone.sideTap();
             });
-            bubble.setOnTouchListener((view,event)->touch(view,event,glass));
+            bubble.setOnTouchListener(this::touch);
             layout=new WindowManager.LayoutParams(size,Math.round(glass.d(96)),WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                     PixelFormat.TRANSLUCENT);
@@ -579,7 +590,7 @@ public final class Bubble extends Service implements Phone.UI {
         v.setPressed(false);
         v.invalidate();
     }
-    private boolean touch(View v,MotionEvent event,Glass glass){
+    private boolean touch(View v,MotionEvent event){
         int action=event.getActionMasked();
         if(!visible || v!=bubble || appVisible || v.getVisibility()!=View.VISIBLE ||
                 event.getPointerCount()!=1 || (event.getFlags()&MotionEvent.FLAG_CANCELED)!=0 ||
@@ -591,6 +602,7 @@ public final class Bubble extends Service implements Phone.UI {
         if(action!=MotionEvent.ACTION_MOVE && fitWindow(false)) return true;
         float x=event.getRawX(),y=event.getRawY();
         float px=event.getX(),py=event.getY();
+        float screenX=layout.x+px;
         int width=v.getWidth()>0?v.getWidth():layout.width;
         int height=v.getHeight()>0?v.getHeight():layout.height;
         boolean inside=px>=0 && px<width && py>=0 && py<height;
@@ -630,7 +642,7 @@ public final class Bubble extends Service implements Phone.UI {
             if(tap) v.performClick();
             armEdge();
         } else {
-            if(v.isPressed()) glass.sideLight(py/height,1-px/width);
+            if(v.isPressed()){pressX=screenX;pressY=py;}
             v.invalidate();
         }
         return true;

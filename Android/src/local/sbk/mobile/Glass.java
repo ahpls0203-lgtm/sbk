@@ -228,6 +228,26 @@ final class Glass {
         }
         return Bitmap.createBitmap(colors,n*2,n,Bitmap.Config.ARGB_8888);
     }
+    // 到边后玻璃常态仅留 2.85dp。形变和回执共用光心，手机首页不调用。
+    private static final float REST=SIDE_RADIUS+2.85f;
+    private float tuck,spread,wall,anchor;
+    private boolean returning;
+    float dock(float amount,float openingFrom,boolean left,int gap,int width,int travel){
+        // 近边拖出半个热区前保持抓取点不滑动；快速换侧时在半程前完全回中。
+        float start=Math.min(d(24),travel*.2f);
+        float free=ease((gap-start)/Math.max(1,Math.min(d(52),travel*.5f-start)));
+        tuck=amount*(1-free);
+        returning=openingFrom==1;
+        spread=ease((openingFrom-tuck)/.24f);
+        wall=left?1:-1;
+        anchor=REST+(3-REST)*ease(tuck);
+        return d(anchor)+(width*.5f-d(anchor))*free;
+    }
+    // 两条接触线从腹部向圆肩传播。近壁先润湿，内侧随后收颈，在末端只回弹一次。
+    private static float pulse(float u){
+        float t=ease(u);
+        return 4*t*(1-t);
+    }
     // 中间、肩部、端部只取真实先后包络，网格和轮廓共用一条截面。
     private void contour(float power,float echo,float tip,boolean vertical){
         shape.rewind();
@@ -238,8 +258,30 @@ final class Glass {
             float v=2f*i/SEGMENTS-1;
             float radius=base+3.8f*power*soft(1.95f*v)+2.48f*echo*soft((Math.abs(v)-.56f)*3.8f);
             float bend=.72f*(echo-power)*(float)Math.sin(3*v);
+            float along=end*v;
+            if(vertical && tuck>0){
+                float a=Math.abs(v),lag=ease(a/.86f);
+                float close=tuck-.32f*lag,open=1-tuck-.28f*lag;
+                float near=ease(close/.22f),far=ease((close-.08f)/.465f);
+                float dip=pulse((close-.43f)/.25f);
+                float lip=2.85f*(1-near)-1.35f*pulse(close/.49f);
+                float reach=REST+SIDE_RADIUS-(REST+SIDE_RADIUS-6)*far-1.45f*dip;
+                if(spread>0){
+                    float push=ease(open/.53f),release=ease((open-.35f)/.37f);
+                    lip+=spread*(2.85f*release-.78f*pulse(open/.56f)-lip);
+                    reach+=spread*(6+(REST+SIDE_RADIUS-6)*push+1.27f*pulse((open-.37f)/.35f)-reach);
+                }
+                float scale=27/SIDE_RADIUS;
+                bend=bend*(1-tuck)+wall*scale*(anchor-(lip+reach)*.5f);
+                radius=(radius-27)*(1-tuck)+scale*(reach-lip)*.5f;
+                // 细条的圆头半径随末端厚度一起变，避免把 10.5dp 圆肩横压成尖角。
+                float tail=ease((tuck-.4f)/.47f);
+                tail+=spread*(1-ease((1-tuck-.28f)/.53f)-tail);
+                float stem=Math.min(1,a/(1-1/SIDE_ASPECT));
+                along+=Math.copySign(1,v)*scale*tail*(4.5f*stem-7.5f*cap(v,true));
+            }
             int top=2*i,bottom=top+2*(SEGMENTS+1);
-            mesh[top]=mesh[bottom]=end*v;
+            mesh[top]=mesh[bottom]=along;
             mesh[top+1]=bend-radius;
             mesh[bottom+1]=bend+radius;
         }
@@ -422,6 +464,16 @@ final class Glass {
         if(vertical){
             stroke(dark?0xa6cee9ff:0x955481a2,27/r);
             c.drawPath(shape,paint);
+            if(tuck>0 && tuck<1){
+                // 折光落在真实弯曲的内沿上，随接触线分开、消退，不另画波纹。
+                float phase=returning?1-tuck:tuck+spread*(1-2*tuck);
+                int step=Math.round(SEGMENTS*.43f*ease((phase-.14f)/.58f));
+                float light=returning?pulse(phase)*spread:pulse(tuck);
+                for(int side=-1;side<=1;side+=2){
+                    int i=SEGMENTS+side*step*2+(wall<0?2*(SEGMENTS+1):0);
+                    glint(c,mesh[i],mesh[i+1]+wall*3,27,.77f*light);
+                }
+            }
         }
         if(active && !draining && cue==null) tide(c,motion,vertical,reduced);
         if(active||draining){
