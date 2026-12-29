@@ -253,6 +253,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
         guard session.allowed(), !session.blocked, !session.running, !isOn, remote || !host.isEmpty else { return }
         if let issue=session.cloudHint, restoring == nil { status=issue;draw();return }
         existingPhone=false
+        let access:PeerIdentity.Access = restoring != nil ? .resume : remote && !pairing ? .reconnect : .setup
         let address=remote ? "127.0.0.1" : host
         let number:UInt16=remote ? 0 : port
         let site=self.site
@@ -260,8 +261,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
         preparing=Task { [weak self] in
             do {
                 let prepared=try await PeerIdentity.background {
-                    // 只有用户主动开启同网时才允许系统询问。恢复时核对同一份已批准身份。
-                    let identity=try PeerIdentity.load(resuming:remote && !pairing || restoring != nil)
+                    let identity=try PeerIdentity.load(access)
                     if pairing && identity.phoneKey != nil { throw ExistingDevice() }
                     if let restoring {
                         guard let approved=identity.phoneKey, restoring == identity.pin + approved,
@@ -283,8 +283,9 @@ final class PhonePane: NSObject, NSWindowDelegate {
             } catch {
                 guard let self, !Task.isCancelled else { return }
                 self.preparing=nil
-                self.existingPhone=error is ExistingDevice
-                self.status=self.existingPhone ? "" : DirectServer.issue(error)
+                // 手动重连失败仍留在重连页，不能通过「重新准备」误走新建配对。
+                self.existingPhone=error is ExistingDevice || access == .reconnect
+                self.status=error is ExistingDevice ? "" : DirectServer.issue(error)
                 self.draw()
                 self.didChange()
             }
@@ -434,7 +435,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
                 wide("导出线路指纹…",compact ? 304:396,#selector(exportRoute))
                 wide("核对登记并显示配对码…",primary,#selector(checkRoute))
             case .retry: wide("重新准备",primary,#selector(retryRemote))
-            case .existing:
+            case .existing,.reconnect:
                 if target?.pairingSetup == true || target?.server?.canRelay == true {
                     wide("使用已配对手机开启跨网",primary,#selector(usePairedRelay))
                 }
@@ -447,12 +448,13 @@ final class PhonePane: NSObject, NSWindowDelegate {
         return page
     }
     private enum PairingAction {
-        case unavailable,occupied,existing,preparing,register,checking,connected,waiting,retry
+        case unavailable,occupied,existing,reconnect,preparing,register,checking,connected,waiting,retry
         var content:(String,String) {
             switch self {
             case .unavailable:return ("未配置跨网服务","此版本仍可使用同网配对。")
             case .occupied:return ("已有连接正在使用","请先关闭原连接，再准备跨网配对。\n关闭连接不会解除原有配对。")
-            case .existing:return ("已有配对","使用原手机无需再扫码。换机请先在\n「连接手机」中确认解除配对。")
+            case .existing:return ("已有配对","原手机不用扫码，开启后在手机点「重新连接」。\n换机请先在「连接手机」中确认解除配对。")
+            case .reconnect:return ("跨网连接未开启","可重试连接原手机，不会生成新配对码。")
             case .preparing:return ("正在准备跨网配对","系统可能要求授权访问配对身份。")
             case .register:return ("跨网首次配对","首次请导出线路指纹，由站点管理员登记。\n仅与本人共享，下一步将显示限时配对码。")
             case .checking:return ("正在核对线路登记","通过后将显示仅限本次使用的配对码。")
@@ -475,7 +477,8 @@ final class PhonePane: NSObject, NSWindowDelegate {
             if !server.listening { return .preparing }
             return server.checking ? .checking : .register
         }
-        return existingPhone ? .existing : .retry
+        if existingPhone { return status.isEmpty ? .existing : .reconnect }
+        return .retry
     }
     private var pairingNote:String {
         guard pairingSetup else { return server?.relayStatus ?? "" }

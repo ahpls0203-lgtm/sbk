@@ -103,13 +103,16 @@ struct PeerIdentity: Codable, Sendable {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "local.sbk.VoicePen.phone",
          kSecAttrAccount as String: "direct"]
     }
-    static func load(resuming:Bool = false) throws -> PeerIdentity {
+    enum Access { case setup, reconnect, resume }
+    static func load(_ access: Access) throws -> PeerIdentity {
         VaultLane.lock.lock()
         defer { VaultLane.lock.unlock() }
         try Task.checkCancellation()
         var request = query
         request[kSecReturnData as String] = true
         var result: CFTypeRef?
+        // 只有解锁后的自动恢复禁止交互。手动重连沿用系统授权，不能补建身份。
+        let resuming = access == .resume
         let quiet = resuming ? SBKQuietBegin() : 0
         guard quiet >= 0 else { throw Notice("配对身份尚未解锁") }
         let code = SecItemCopyMatching(request as CFDictionary, &result)
@@ -117,13 +120,13 @@ struct PeerIdentity: Codable, Sendable {
         try Task.checkCancellation()
         switch code {
         case errSecItemNotFound:
-            guard !resuming else { throw Notice("未找到配对，请在同网开启连接并扫码") }
+            guard access == .setup else { throw Notice("未找到原配对，请关闭后重新打开配对窗口") }
             let fresh = try PeerIdentity()
             try fresh.save()
             return fresh
         case errSecUserCanceled: throw Notice("已取消钥匙串授权，可重新开启连接")
         case errSecAuthFailed: throw Notice("授权未通过，请重试并允许访问配对身份")
-        case errSecInteractionNotAllowed,errSecNotAvailable: throw Notice("钥匙串尚未解锁，请解锁后重新开启同网连接")
+        case errSecInteractionNotAllowed,errSecNotAvailable: throw Notice("钥匙串尚未解锁，请解锁后手动重连")
         case errSecSuccess: break
         default: throw Notice("无法读取配对身份，请检查钥匙串权限后重试")
         }
