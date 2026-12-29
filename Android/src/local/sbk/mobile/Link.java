@@ -14,6 +14,7 @@ public interface Link {
         void delivered(String id, Result result);
         default void delivered(String id,Result result,String detail){ delivered(id,result); }
         void failed(String id);
+        default void failed(String id,String reason){ failed(id); }
         default void imageReady(String id) {}
         default void padDenied() {}
     }

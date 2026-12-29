@@ -362,5 +362,31 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
               Motion.offset(105)<-5 && Motion.offset(350)==0,"减动静止与短震归位");
         System.out.println("PASS 未配对保护、终稿与回执、迟到事件、手工编辑、润色预览、剪贴直送、断线与后台释放、声波流光");
     }
-    public static void main(String[] args){ new PhoneChecks().history(); new PhoneChecks().floating(); new PhoneChecks().receiptCues(); new PhoneChecks().remoteDrafts(); new PhoneChecks().run(); }
+    void phoneOnly(){
+        phone.attach();remote=true;status(Status.READY);
+        for(String marker:new String[]{"PHONE_ONLY","PHONE_RISK"}){
+            phone.record();stream.level(.2f);stream.level(.3f);
+            phone.end(Phone.End.ORIGINAL);
+            phone.transcript(phone.pending,1,marker,true);
+            String id=phone.pending;
+            phone.delivered(id,Result.REFUSED,marker);
+            phone.delivered(id,Result.VERIFIED);
+            check(phone.pending==null && feedback.get(feedback.size()-1)==Phone.Cue.HELD &&
+                    notice.contains("手机草稿"),"保稿回执独立，迟到成功无效");
+            int sent=deliveries;
+            status(Status.OFFLINE);status(Status.READY);recover(marker);phone.confirm();
+            check(phone.needsLocal() && phone.review==Phone.Review.HELD && deliveries==sent,"重连不补投");
+            phone.cancel();
+        }
+        check(Collections.frequency(feedback,Phone.Cue.LOCAL)==2,"每笔只报一次开录");
+        phone.record();phone.end(Phone.End.POLISH);phone.transcript(phone.pending,1,"整理前原稿",true);
+        phone.failed(phone.pending,"PHONE_ONLY");recover("整理前原稿");
+        check(phone.review==Phone.Review.HELD && phone.needsLocal(),"仅留手机时保留整理前原稿");
+        phone.cancel();
+        phone.record();phone.end(Phone.End.ORIGINAL);phone.transcript(phone.pending,1,"待核",true);
+        phone.delivered(phone.pending,Result.UNKNOWN,"PHONE_ONLY");recover("待核");
+        check(phone.review.uncertain && feedback.get(feedback.size()-1)==Phone.Cue.CHECK,"矛盾的保稿标记不能否定已发出的请求");
+        phone.close();
+    }
+    public static void main(String[] args){ new PhoneChecks().phoneOnly(); new PhoneChecks().history(); new PhoneChecks().floating(); new PhoneChecks().receiptCues(); new PhoneChecks().remoteDrafts(); new PhoneChecks().run(); }
 }

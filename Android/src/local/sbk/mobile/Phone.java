@@ -7,10 +7,10 @@ import java.util.UUID;
 final class Phone implements Link.Events {
     enum Mode { IDLE, RECORDING, DRAINING, POLISHING, EDITING, PREVIEW, SENDING }
     enum End { ORIGINAL, EDIT, POLISH }
-    enum Cue { START, LOCAL, VERIFIED, COPIED, CHECK, FAILED, NETWORK, CANCEL }
+    enum Cue { START, LOCAL, VERIFIED, COPIED, CHECK, FAILED, NETWORK, CANCEL, HELD }
     enum Review {
         NONE("",false), CHECK("先核对 Mac",true), BACKUP("已留 Mac 剪贴板，先核对",true),
-        REFUSED("Mac 未写入",false), UNSENT("未发送 · 手机草稿",false);
+        REFUSED("Mac 未写入",false), UNSENT("未发送 · 手机草稿",false), HELD("仅在手机 · 未写入",false);
         final String title;
         final boolean uncertain;
         Review(String title,boolean uncertain){this.title=title;this.uncertain=uncertain;}
@@ -114,12 +114,12 @@ final class Phone implements Link.Events {
                 ui.level(value);
                 if(!heard && ready()){ heard=true; ui.feedback(link.engine()==Link.Engine.LOCAL?Cue.LOCAL:Cue.START); }
             }
-            public void failed(){ Phone.this.failed(id); }
-        })) failed(id);
+            public void failed(){ Phone.this.failed(id,"MIC"); }
+        })) failed(id,"MIC");
     }
     void end(End choice) {
         if(mode!=Mode.RECORDING) return;
-        if(!ui.speechAllowed() || capture.silenced()){ failed(pending); return; }
+        if(!ui.speechAllowed() || capture.silenced()){ failed(pending,"MIC"); return; }
         capture.stop();
         ending=choice;
         String id=pending;
@@ -236,6 +236,7 @@ final class Phone implements Link.Events {
                     result==Link.Result.UNKNOWN ? Cue.CHECK : Cue.FAILED);
             return;
         }
+        if(result==Link.Result.REFUSED && sending!=Link.Source.CLIPBOARD && keepOnPhone(detail)) return;
         if(result==Link.Result.VERIFIED || result==Link.Result.MAC_CLIPBOARD) {
             review=Review.NONE;
             original=text="";
@@ -284,13 +285,36 @@ final class Phone implements Link.Events {
         restore();
         ui.notice(reason);
     }
-    @Override public void failed(String id) {
+    private boolean keepOnPhone(String detail){
+        boolean protectedInput="PHONE_ONLY".equals(detail);
+        if(empty(text) || (!protectedInput && !"PHONE_RISK".equals(detail))) return false;
+        review=Review.HELD;
+        pending=null;
+        restore();
+        ui.notice((protectedInput?"Mac 正在保护输入":"Mac 目标受保护或无法确认")+"，未写入 · 请在手机草稿中查看");
+        ui.feedback(Cue.HELD);
+        return true;
+    }
+    @Override public void failed(String id) { failed(id,""); }
+    @Override public void failed(String id,String detail) {
         if(!accepts(id)) return;
+        if(mode==Mode.POLISHING && keepOnPhone(detail)) return;
+        String hint="";
+        if("BUSY".equals(detail)) hint="Mac 正忙，请在空闲后重新开始";
+        else if("ACCESS".equals(detail)) hint="请检查 Mac 的识别服务和授权";
+        else if("LIMIT".equals(detail)) hint="请检查识别额度或请求频率";
+        else if("MIC".equals(detail)) hint="手机收音异常，请检查麦克风权限和占用";
+        else if("AUDIO".equals(detail)) hint="Mac 未收到有效音频，请检查手机收音";
+        else if("NETWORK".equals(detail)) hint="识别连接中断，请检查网络";
+        else if("SPEECH".equals(detail)) hint="识别未完成，请检查 Mac 听写状态";
         Cue cue=!ready()?Cue.NETWORK:mode==Mode.SENDING && !preparingImage()?Cue.CHECK:Cue.FAILED;
+        if(!ready()) hint="与 Mac 的连接已中断";
+        else if(cue==Cue.FAILED && "NETWORK".equals(detail)) cue=Cue.NETWORK;
         if(mode==Mode.SENDING && sending!=Link.Source.CLIPBOARD) review=Review.CHECK;
         if(preparingImage()) cancelImage("图片传输已中止，未留板");
         else interrupt(mode==Mode.POLISHING?"润色未完成，已保留手机原稿":
                   mode==Mode.SENDING?"未获回执，请先检查 Mac，未重发":
+                  !hint.isEmpty()?hint+(empty(text)?"，未发送":"，片段保留在手机"):
                   empty(text)?"收音或转写中断，未发送":"已中断，未发送，片段保留在手机");
         ui.feedback(cue);
     }

@@ -37,6 +37,7 @@ final class Cues {
                 if(pool==player && status==0) ready.add(id);
             });
             for(Phone.Cue cue:Phone.Cue.values()){
+                if(cue==Phone.Cue.HELD) continue;
                 String name=cue.name().toLowerCase(Locale.ROOT);
                 try(AssetFileDescriptor file=context.getAssets().openFd("Tones/"+name+".wav")){
                     sounds.put(cue,player.load(file,1));
@@ -50,7 +51,7 @@ final class Cues {
     }
     void play(Phone.Cue cue){
         silence();
-        Integer sample=sounds.get(cue);
+        Integer sample=sounds.get(cue==Phone.Cue.HELD?Phone.Cue.CHECK:cue);
         if(player==null || sample==null || !ready.contains(sample)) return;
         try {
             if(audio.getRingerMode()!=AudioManager.RINGER_MODE_NORMAL || audio.isStreamMute(AudioManager.STREAM_SYSTEM)) return;

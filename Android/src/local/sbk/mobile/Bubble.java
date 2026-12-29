@@ -22,6 +22,7 @@ public final class Bubble extends Service implements Phone.UI {
     private boolean appVisible=true;
     private Phone phone;
     private Cues cues;
+    private final Haptics haptics=new Haptics();
     private final Handler ui=new Handler(Looper.getMainLooper());
     private Motion motion=new Motion();
     private Phone.Cue cue;
@@ -73,6 +74,7 @@ public final class Bubble extends Service implements Phone.UI {
         boolean locked=screenOff || !unlocked();
         if(locked==sleeping) return;
         sleeping=locked;
+        haptics.reset();
         ui.removeCallbacks(reconnect);
         cancelTouch(bubble);
         cue=null;
@@ -105,6 +107,7 @@ public final class Bubble extends Service implements Phone.UI {
         if(b==null || b.phone!=app.phone) return;
         b.owner=new java.lang.ref.WeakReference<>(app);
         b.appVisible=true;
+        b.haptics.reset();
         b.ui.removeCallbacks(b.reconnect);
         b.bubble.setVisibility(View.GONE);
         b.cues.close();
@@ -120,6 +123,7 @@ public final class Bubble extends Service implements Phone.UI {
         b.checkSession();
         if(running!=b) return false;
         b.appVisible=false;
+        b.haptics.enable(app.haptics.enabled());
         b.previous=null;
         b.cue=null;
         b.soundEnabled=app.getPreferences(MODE_PRIVATE).getBoolean("sounds",true);
@@ -142,9 +146,81 @@ public final class Bubble extends Service implements Phone.UI {
     private WindowManager.LayoutParams layout;
     // 左上角可移动范围，边界包含悬浮键完整热区。以窗口为原点，避免重复计算系统栏。
     private final Rect travel=new Rect();
+    // travel 始终按全键计算。只改变覆盖窗口的实际宽度，不占用系统返回手势。
+    private int fullWidth,railWidth;
+    private float tucked;
+    private boolean leftEdge,openingRail;
+    private ValueAnimator folding;
+    private boolean exploring(){
+        android.view.accessibility.AccessibilityManager reader=getSystemService(android.view.accessibility.AccessibilityManager.class);
+        return reader!=null && reader.isTouchExplorationEnabled();
+    }
+    private boolean idleEdge(){
+        return running==this && !appVisible && !sleeping && bubble.isShown() &&
+                pointer==MotionEvent.INVALID_POINTER_ID && phone.mode==Phone.Mode.IDLE &&
+                (snap==null || !snap.isRunning()) && !exploring() &&
+                (layout.x==travel.left || layout.x+layout.width==travel.right+fullWidth);
+    }
+    private final Runnable tuck=()->{
+        if(idleEdge()) fold(true);
+    };
+    private void armEdge(){
+        ui.removeCallbacks(tuck);
+        if(tucked==0 && idleEdge()) ui.postDelayed(tuck,3000);
+    }
+    private void stopFold(){
+        ui.removeCallbacks(tuck);
+        if(folding!=null){folding.cancel();folding=null;}
+    }
+    private void resizeRail(int width){
+        if(layout.width==width) return;
+        layout.width=width;
+        layout.x=leftEdge?travel.left:travel.right+fullWidth-width;
+        try{manager.updateViewLayout(bubble,layout);}
+        catch(RuntimeException ex){shutdown("悬浮键位置不可用，已停止悬浮听写");}
+    }
+    private void fold(boolean close){
+        stopFold();
+        if(close) leftEdge=layout.x==travel.left;
+        else resizeRail(fullWidth);
+        float end=close?1:0;
+        if(tucked==end || running!=this) return;
+        if(!ValueAnimator.areAnimatorsEnabled() || !bubble.isShown() || appVisible || sleeping || exploring()){
+            tucked=end;
+            if(close) resizeRail(railWidth);
+            if(bubble!=null) bubble.invalidate();
+            return;
+        }
+        openingRail=!close;
+        folding=ValueAnimator.ofFloat(tucked,end);
+        folding.setDuration(close?230:130);
+        folding.addUpdateListener(a->{
+            if(folding!=a || running!=this) return;
+            tucked=(float)a.getAnimatedValue();
+            if(close)resizeRail(fullWidth-Math.round((fullWidth-railWidth)*tucked));
+            // 展开中松手、取消或触发多指时，最后一帧再续计时。按住与收音中仍不计时。
+            else if(tucked==0 && !ui.hasCallbacks(tuck)) armEdge();
+            if(bubble!=null)bubble.invalidate();
+        });
+        folding.start();
+    }
+    // 快点录音不必等玻璃就位；收到首帧或结果时，已经展开中的玻璃继续走完尾段。
+    private void expandForUse(){
+        ui.removeCallbacks(tuck);
+        if(openingRail && folding!=null && folding.isRunning()) return;
+        expandNow();
+    }
+    private void expandNow(){
+        stopFold();tucked=0;
+        if(running==this && layout!=null) resizeRail(fullWidth);
+        if(bubble!=null)bubble.invalidate();
+    }
     private final Runnable reflow=()->{
-        if(running==this && !fitWindow(false) && this.pointer==MotionEvent.INVALID_POINTER_ID &&
-                !this.appVisible && (this.snap==null || !this.snap.isRunning())) snapToSide();
+        if(running==this && !fitWindow(false) && tucked==0 && this.pointer==MotionEvent.INVALID_POINTER_ID &&
+                !this.appVisible && (this.snap==null || !this.snap.isRunning())) {
+            snapToSide();
+            if(!ui.hasCallbacks(tuck)) armEdge();
+        }
     };
     @Override public void onConfigurationChanged(android.content.res.Configuration config){
         super.onConfigurationChanged(config);
@@ -158,11 +234,12 @@ public final class Bubble extends Service implements Phone.UI {
         Rect bounds=metrics.getBounds();
         Insets safe=metrics.getWindowInsets().getInsetsIgnoringVisibility(
                 WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout()|WindowInsets.Type.mandatorySystemGestures());
-        int right=Math.max(safe.left,bounds.width()-safe.right-layout.width);
+        int right=Math.max(safe.left,bounds.width()-safe.right-fullWidth);
         int bottom=Math.max(safe.top,bounds.height()-safe.bottom-layout.height);
         if(!initial && travel.left==safe.left && travel.top==safe.top && travel.right==right && travel.bottom==bottom) return false;
         boolean left=!initial && layout.x<travel.exactCenterX();
         float fraction=initial || travel.height()==0?.5f:(layout.y-travel.top)/(float)travel.height();
+        stopFold();tucked=0;layout.width=fullWidth;
         travel.set(safe.left,safe.top,right,bottom);
         layout.x=left?travel.left:travel.right;
         layout.y=travel.top+Math.round(travel.height()*Math.max(0,Math.min(1,fraction)));
@@ -180,12 +257,14 @@ public final class Bubble extends Service implements Phone.UI {
     private void stopSnap(){
         if(snap!=null){ snap.cancel(); snap=null; }
     }
-    private void snapToSide(){
+    private void snapToSide(){snapToSide(false);}
+    private void snapToSide(boolean user){
+        if(layout.width!=fullWidth) return;
         int end=layout.x<travel.exactCenterX()?travel.left:travel.right;
         int gap=layout.x-end;
         if(gap==0 || running!=this) return;
         stopSnap();
-        if(appVisible || !bubble.isShown() || !ValueAnimator.areAnimatorsEnabled()){ place(end);return; }
+        if(appVisible || !bubble.isShown() || !ValueAnimator.areAnimatorsEnabled()){ place(end);armEdge();return; }
         // 以屏内的一次轻回弹收住，悬浮层不越过系统安全区，纵坐标保持释放位置。
         float rebound=Math.min(Math.abs(gap)*.08f,layout.width*.095f);
         snap=ValueAnimator.ofFloat(0,1);
@@ -197,6 +276,11 @@ public final class Bubble extends Service implements Phone.UI {
             float offset=t<.68f?gap*(float)Math.pow(1-t/.68f,2):
                     Math.signum(gap)*rebound*(float)Math.pow(Math.sin((t-.68f)*Math.PI/.32),2);
             place(end+Math.round(offset));
+            if(t>=1 && frame==snap){
+                snap=null;
+                if(user && !sleeping) haptics.touch(bubble,Haptics.Touch.DROP);
+                armEdge();
+            }
         });
         snap.start();
     }
@@ -285,7 +369,8 @@ public final class Bubble extends Service implements Phone.UI {
             Context overlay=createDisplayContext(display).createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,null);
             manager=overlay.getSystemService(WindowManager.class);
             Glass glass=new Glass(getResources().getDisplayMetrics().density);
-            int size=Math.round(glass.d(65));
+            int size=fullWidth=Math.round(glass.d(48));
+            railWidth=Math.round(glass.d(18));
             bubble=new View(overlay){
                 private final Paint standby=new Paint(Paint.ANTI_ALIAS_FLAG);
                 @Override public WindowInsets onApplyWindowInsets(WindowInsets insets){
@@ -324,16 +409,24 @@ public final class Bubble extends Service implements Phone.UI {
                     boolean live=phone.receiving();
                     boolean flash=cue!=null && elapsed<(cue==Phone.Cue.VERIFIED?940:1400);
                     if(live) motion.frame(now,reduced);
-                    glass.liquid(canvas,getWidth()/2f,getHeight()/2f,glass.d(13),true,isPressed(),
+                    // 将同一枚圆肩玻璃平移到屏外。仅露出约 6dp，内侧弧面与高光连续。
+                    float inset=fullWidth*.5f*(1-tucked)+glass.d(6-Glass.SIDE_RADIUS)*tucked;
+                    float center=leftEdge?inset:getWidth()-inset;
+                    canvas.save();
+                    canvas.clipRect(0,0,getWidth(),getHeight());
+                    glass.liquid(canvas,center,getHeight()/2f,glass.d(Glass.SIDE_RADIUS),true,isPressed(),
                             live?motion:null,phone.busy() || phone.mode==Phone.Mode.RECORDING&&!live,
                             flash?cue:null,elapsed,reduced);
                     if(!phone.ready() && !flash){
-                        float x=getWidth()/2f,y=getHeight()/2f;
+                        float x=leftEdge?Math.max(glass.d(3),center):Math.min(getWidth()-glass.d(3),center);
+                        float y=getHeight()/2f;
+                        canvas.scale(1-.58f*tucked,1-.58f*tucked,x,y);
                         standby.setColor(0xc0573812);
                         canvas.drawCircle(x,y,glass.d(5.5f),standby);
                         standby.setColor(0xffffdb85);
                         canvas.drawCircle(x,y,glass.d(4.1f),standby);
                     }
+                    canvas.restore();
                     if(!reduced && (live || flash && cue==Phone.Cue.VERIFIED)) postInvalidateOnAnimation();
                 }
             };
@@ -343,6 +436,7 @@ public final class Bubble extends Service implements Phone.UI {
                 if(running!=this || v!=bubble || appVisible || !v.isShown()) return;
                 checkSession();
                 if(running!=this || sleeping) return;
+                expandForUse();
                 if(!phone.ready()){
                     feedback(Phone.Cue.NETWORK);
                     notice("正在等待连接，就绪后请再次点按");
@@ -352,7 +446,7 @@ public final class Bubble extends Service implements Phone.UI {
                 phone.sideTap();
             });
             bubble.setOnTouchListener((view,event)->touch(view,event,glass));
-            layout=new WindowManager.LayoutParams(size,Math.round(glass.d(82)),WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            layout=new WindowManager.LayoutParams(size,Math.round(glass.d(96)),WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                     PixelFormat.TRANSLUCENT);
             layout.gravity=Gravity.TOP|Gravity.LEFT;
@@ -378,6 +472,8 @@ public final class Bubble extends Service implements Phone.UI {
             if(running!=Bubble.this) return;
             checkSession();
             if(running!=Bubble.this) return;
+            if(tucked>0 && exploring()) expandNow();
+            if(tucked==0 && !ui.hasCallbacks(tuck) && idleEdge()) armEdge();
             if(!appVisible && phone.mode==Phone.Mode.RECORDING &&
                     SystemClock.uptimeMillis()-Math.max(started,lastAudio)>5000) phone.failed(phone.pending);
             ui.postDelayed(this,phone.mode==Phone.Mode.RECORDING?300:1000);
@@ -419,7 +515,11 @@ public final class Bubble extends Service implements Phone.UI {
             retries=Math.min(5,retries+1);
         }
         if(previous!=phone.mode){
+            if(previous==Phone.Mode.RECORDING && phone.mode==Phone.Mode.DRAINING && !sleeping)
+                haptics.touch(bubble,Haptics.Touch.STOP);
+            if(phone.mode==Phone.Mode.RECORDING) haptics.reset();
             previous=phone.mode;
+            if(previous==Phone.Mode.IDLE) armEdge();else expandForUse();
             cue=null;
             if(previous==Phone.Mode.RECORDING){
                 cues.silence();
@@ -446,12 +546,13 @@ public final class Bubble extends Service implements Phone.UI {
     @Override public void feedback(Phone.Cue value){
         if(running!=this || appVisible || !permitted()) return;
         boolean opening=value==Phone.Cue.START || value==Phone.Cue.LOCAL;
+        expandForUse();
+        armEdge();
         if(opening) notifyState();
         cues.play(value);
         cue=opening?null:value;
         feedbackAt=SystemClock.uptimeMillis();
-        bubble.performHapticFeedback(opening || value==Phone.Cue.VERIFIED?
-                HapticFeedbackConstants.CONFIRM:HapticFeedbackConstants.CONTEXT_CLICK);
+        haptics.cue(bubble,value);
         bubble.invalidate();
         if(cue!=null) bubble.postInvalidateDelayed(cue==Phone.Cue.VERIFIED?940:1400);
     }
@@ -465,7 +566,11 @@ public final class Bubble extends Service implements Phone.UI {
 
     private void cancelTouch(View v){
         clearTouch(v);
-        if(running==this && v==bubble && layout!=null) snapToSide();
+        if(running==this && v==bubble && layout!=null){
+            if(appVisible || sleeping || !v.isShown()) expandNow();
+            snapToSide();
+            armEdge();
+        }
     }
     private void clearTouch(View v){
         stopSnap();
@@ -494,15 +599,21 @@ public final class Bubble extends Service implements Phone.UI {
             clearTouch(v);
             if(!inside){snapToSide();return true;}
             pointer=event.getPointerId(0);
+            fold(false);
+            if(running!=this) return true;
             startX=x;startY=y;
             initialX=layout.x;initialY=layout.y;
             v.setPressed(true);
+            haptics.touch(v,Haptics.Touch.DOWN);
         } else if(pointer==MotionEvent.INVALID_POINTER_ID || event.getPointerId(0)!=pointer){
             cancelTouch(v);
             return true;
         }
         // 离开热区即永久放弃本次点击，仍允许后续越过拖动阈值继续移位。
-        if(Math.hypot(x-startX,y-startY)>ViewConfiguration.get(this).getScaledTouchSlop()) moved=true;
+        if(!moved && Math.hypot(x-startX,y-startY)>ViewConfiguration.get(this).getScaledTouchSlop()){
+            moved=true;
+            haptics.touch(v,Haptics.Touch.GRAB);
+        }
         if(moved || !inside) v.setPressed(false);
         if(moved){
             layout.x=Math.max(travel.left,Math.min(travel.right,initialX+Math.round(x-startX)));
@@ -512,10 +623,14 @@ public final class Bubble extends Service implements Phone.UI {
         }
         if(action==MotionEvent.ACTION_UP){
             boolean tap=v.isPressed() && inside && !moved && !intercepted;
-            cancelTouch(v);
+            boolean dragged=moved;
+            if(dragged) haptics.touch(v,Haptics.Touch.RELEASE);
+            clearTouch(v);
+            snapToSide(dragged);
             if(tap) v.performClick();
+            armEdge();
         } else {
-            if(v.isPressed()) glass.touchLight(py/height,1-px/width);
+            if(v.isPressed()) glass.sideLight(py/height,1-px/width);
             v.invalidate();
         }
         return true;
@@ -530,6 +645,8 @@ public final class Bubble extends Service implements Phone.UI {
         stopSelf();
     }
     private void release(){
+        stopFold();
+        haptics.reset();
         if(networks!=null){networks.close();networks=null;}
         if(running==this){
             running=null;

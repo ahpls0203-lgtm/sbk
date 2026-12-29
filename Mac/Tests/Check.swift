@@ -101,6 +101,7 @@ enum Check {
             return CFGetTypeID(value) == CFBooleanGetTypeID() && value.boolValue
         }
         try require(PhonePane.resultCue(.prepared) == nil && PhonePane.resultCue(.delivered(.verified)) == .verified &&
+                    PhonePane.resultCue(.held) == .stored &&
                     PhonePane.resultCue(.delivered(.uncertainCopied)) == .check &&
                     PhonePane.resultCue(.delivered(.copied)) == .copied &&
                     PhonePane.resultCue(.cancelled) == .cancel && PhonePane.resultCue(.disconnected) == .network &&
@@ -790,11 +791,15 @@ enum Check {
                 if scenario == "新复制" { board.clearContents(); board.setString("期间复制",forType:.string) }
                 if scenario == "安全输入" { field?.sensitive = true }
             }
-            let result = await Delivery.withBackup("整理成稿",target:field) {
+            var protectedWrite=false
+            let result = await Delivery.withBackup("整理成稿",target:field,stage:{ step in
+                if step == .protected { protectedWrite=true }
+            }) {
                 backups += 1
                 return Delivery.copy("整理成稿",board:board,expected:before)
             }
             let expected:Outcome = scenario == "备板" ? .uncertainCopied : scenario == "新复制" ? .uncertainNewerCopy : .uncertain
+            try require(protectedWrite == field.sensitive, "写入后保护锁定未核验")
             try require(result == expected && field.attempts == 1 && backups == (field.sensitive ? 0 : 1) &&
                         board.string(forType:.string) == (scenario == "备板" ? "整理成稿" : "期间复制") &&
                         (!field.sensitive || before == board.changeCount), "不明只备板一次，保护新复制和安全输入")

@@ -577,7 +577,8 @@ final class Session {
         }
     }
 
-    func write(_ text:String,id:UUID,boardVersion:Int,learn:Bool) async -> Outcome {
+    func write(_ text:String,id:UUID,boardVersion:Int,learn:Bool,phone:Bool=false,
+               onProtected:() -> Void = {}) async -> Outcome {
         guard !blocked, allowed(), !Task.isCancelled else { return .protected }
         learning.stop()
         let final = text
@@ -592,7 +593,8 @@ final class Session {
                 } catch { return }
             }
         }
-        return await Delivery.live(text, boardVersion:boardVersion, permitted:allowed, stage:{ stage in
+        return await Delivery.live(text, boardVersion:boardVersion, phone:phone, permitted:allowed, stage:{ stage in
+            if phone && stage == .protected && !Task.isCancelled { onProtected() }
             if self.owner == id { self.deliveryStage = stage }
         },
                                    observe: learn && options.learning ? watcher : nil)

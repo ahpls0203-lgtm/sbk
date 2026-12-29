@@ -58,7 +58,7 @@ final class Home extends FrameLayout {
         lightMic(false);
         if(!phone.canPoint()) return;
         shortcuts=true;
-        haptic();
+        touch(Haptics.Touch.HOLD);
         invalidate();
     }
     private void lightMic(boolean down){
@@ -68,7 +68,12 @@ final class Home extends FrameLayout {
     }
     private void appSettings(){ app.settings(); }
     private boolean idle(){ return phone.mode==Phone.Mode.IDLE; }
-    private void haptic(){ performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK); }
+    private void touch(Haptics.Touch what){app.haptics.touch(this,what);}
+    private boolean shortcut(int index){
+        if(!phone.pointer(KEYS[index],0,0)) return false;
+        touch(index==0?Haptics.Touch.DELETE:index==1?Haptics.Touch.COPY:Haptics.Touch.PASTE);
+        return true;
+    }
     private float d(float n){ return glass.d(n); }
     private void visible(View v,boolean on){ v.setVisibility(on?VISIBLE:GONE); }
 
@@ -175,21 +180,21 @@ final class Home extends FrameLayout {
                     phone.end(action==EDIT?Phone.End.EDIT:Phone.End.POLISH);return true;
                 }
                 if(host==voice && idle() && action>=ERASE && action<ERASE+KEYS.length){
-                    resetTouch();return phone.pointer(KEYS[action-ERASE],0,0);
+                    resetTouch();return shortcut(action-ERASE);
                 }
                 if(host==menu){
-                    if(action==AccessibilityNodeInfo.ACTION_CLICK){ resetTouch();app.settings();return true; }
-                    if(action==SEND_CLIP && idle()){ resetTouch();app.sendClipboard();return true; }
+                    if(action==AccessibilityNodeInfo.ACTION_CLICK){ resetTouch();touch(Haptics.Touch.TAP);app.settings();return true; }
+                    if(action==SEND_CLIP && idle()){ resetTouch();touch(Haptics.Touch.TWICE);app.sendClipboard();return true; }
                 }
                 return super.performAccessibilityAction(host,action,args);
             }
         };
         voice.setAccessibilityDelegate(delegate);
         menu.setAccessibilityDelegate(delegate);
-        tail=chip("↓  回到最新",v->{lookback=false; toEnd();});
+        tail=chip("↓  回到最新",v->{touch(Haptics.Touch.TAP);lookback=false; toEnd();});
         tail.setContentDescription("回到最新");
-        discard=chip("取消",v->phone.dismissEditor());
-        confirm=chip("发送到 Mac",v->phone.confirm());
+        discard=chip("取消",v->{touch(Haptics.Touch.BACK);phone.dismissEditor();});
+        confirm=chip("发送到 Mac",v->{touch(Haptics.Touch.ACCEPT);phone.confirm();});
         scroll.setOnTouchListener((v,event)->{
             int a=event.getActionMasked();
             if(a==MotionEvent.ACTION_DOWN){
@@ -289,6 +294,8 @@ final class Home extends FrameLayout {
                 failed?"Mac 连接异常":phone.status==Link.Status.OFFLINE?"Mac 已断开":"未配对";
         if(!state.equals(connection.getContentDescription())) connection.setContentDescription(state);
         if(changed){
+            if(previous==Phone.Mode.RECORDING && mode==Phone.Mode.DRAINING) touch(Haptics.Touch.STOP);
+            if(live) app.haptics.reset();
             resetTouch();
             clearIssue.run();
             cue=null;waiting=false;
@@ -350,9 +357,7 @@ final class Home extends FrameLayout {
     void feedback(Phone.Cue value){
         cue=value;
         feedbackAt=SystemClock.uptimeMillis();
-        boolean attention=attention();
-        performHapticFeedback(attention || value==Phone.Cue.CANCEL ?
-                HapticFeedbackConstants.CONTEXT_CLICK : HapticFeedbackConstants.CONFIRM);
+        app.haptics.cue(this,value);
         invalidate();
     }
     private boolean attention(){
@@ -410,6 +415,7 @@ final class Home extends FrameLayout {
     private void menuTap(){
         long now=SystemClock.uptimeMillis();
         removeCallbacks(openMenu);
+        touch(now-lastMenu<=ViewConfiguration.getDoubleTapTimeout()?Haptics.Touch.TWICE:Haptics.Touch.TAP);
         if(now-lastMenu<=ViewConfiguration.getDoubleTapTimeout()){
             lastMenu=-1000;
             if(idle()) app.sendClipboard(); else app.settings();
@@ -433,8 +439,8 @@ final class Home extends FrameLayout {
                 magnetX=pull*dx;magnetY=pull*dy;
             }
         }
+        if(selected!=next) touch(next<0?Haptics.Touch.LEAVE:selected<0?Haptics.Touch.PICK:Haptics.Touch.SWITCH);
         if(selected!=next && next>=0){
-            haptic();
             announceForAccessibility(keys?KEY_LABEL[next]:next==0?"编辑原稿":"预览润色");
         }
         selected=next;
@@ -447,6 +453,7 @@ final class Home extends FrameLayout {
         if(action==MotionEvent.ACTION_DOWN){
             resetTouch();
             tracking=true; held=false;
+            touch(Haptics.Touch.DOWN);
             startX=e.getRawX();startY=e.getRawY();
             if(idle()){
                 glass.touchLight(e.getX()/v.getWidth(),e.getY()/v.getHeight());
@@ -468,8 +475,9 @@ final class Home extends FrameLayout {
             int chosen=selected;
             resetTouch();
             if(click) v.performClick();
+            else if(chosen<0) touch(Haptics.Touch.BACK);
             else if(chosen>=0){
-                if(keys && idle()) phone.pointer(KEYS[chosen],0,0);
+                if(keys && idle()) shortcut(chosen);
                 else if(!keys && phone.mode==Phone.Mode.RECORDING)
                     phone.end(chosen==0?Phone.End.EDIT:Phone.End.POLISH);
             }
@@ -522,7 +530,10 @@ final class Home extends FrameLayout {
         boolean alert=attention() && elapsed<1050;
         float shift=alert && !reduced?d(Motion.offset(elapsed)):0;
         boolean pearl=cue==Phone.Cue.VERIFIED && elapsed<940;
-        if(alert || pearl){
+        if(cue==Phone.Cue.HELD && elapsed<1400){
+            alert=true;
+            postInvalidateDelayed(1400-elapsed);
+        }else if(alert || pearl){
             if(!reduced && (pearl || elapsed<350)) postInvalidateOnAnimation();
             else postInvalidateDelayed((pearl?940:1050)-elapsed);
         }

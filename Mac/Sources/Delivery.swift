@@ -98,16 +98,36 @@ struct FocusTarget: WriteTarget {
         return value
     }
     static func current() -> FocusTarget? {
+        var unknown = false
+        return current(unknown:&unknown,phone:false)
+    }
+    static func current(unknown:inout Bool, phone:Bool) -> FocusTarget? {
+        unknown=true
         guard AXIsProcessTrusted(), let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.22)
-        guard let ref = get(root, kAXFocusedUIElementAttribute),
+        var value:CFTypeRef?
+        let status=AXUIElementCopyAttributeValue(root,kAXFocusedUIElementAttribute as CFString,&value)
+        // 明确没有焦点可备板。无权限、读取超时、对象失效不能推断成普通空白区。
+        if status == .noValue { unknown=false;return nil }
+        guard status == .success, let ref=value,
               CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
         let element = ref as! AXUIElement
         var pid: pid_t = 0
         guard AXUIElementGetPid(element, &pid) == .success, pid == app.processIdentifier else { return nil }
         AXUIElementSetMessagingTimeout(element, 0.22)
+        if phone {
+            guard !IsSecureEventInputEnabled(), let role=get(element,kAXRoleAttribute) as? String,
+                  !role.isEmpty, role != kAXUnknownRole else {return nil}
+            for attribute in [kAXSubroleAttribute,"AXProtectedContent"] {
+                let status=AXUIElementCopyAttributeValue(element,attribute as CFString,&value)
+                guard status == .success || status == .attributeUnsupported || status == .noValue else {return nil}
+                if status == .success && ((value as? Bool) == true ||
+                   (value as? String)?.localizedCaseInsensitiveContains("secure") == true) {return nil}
+            }
+        }
+        unknown=false
         return FocusTarget(element: element)
     }
     var sensitive: Bool {
@@ -398,32 +418,40 @@ enum Delivery {
     // 写入和备板分开确认。不明时只备板一次，不重新取目标投递，也不返回普通粘贴提示。
     static func withBackup(_ text:String, target:WriteTarget?, stage:(Stage) -> Void = { _ in },
                            fallback: () -> Outcome) async -> Outcome {
-        var used = false
+        var used = false, protected = false
         func backup() -> Outcome {
             guard !used, !Task.isCancelled, target?.sensitive != true else { return .protected }
             used = true
             return fallback()
         }
-        let result = await send(text,target:target,stage:stage,fallback:backup)
-        guard result == .uncertain, !used else { return result }
+        let result = await send(text,target:target,stage:{ step in
+            if step == .protected { protected = true }
+            stage(step)
+        },fallback:backup)
+        // 请求发出后才遇到保护，保持未核验。即使下一次查询恢复，也不再尝试备板。
+        guard result == .uncertain, !used, !protected else { return result }
         switch backup() {
         case .copied: return .uncertainCopied
         case .newerCopy: return .uncertainNewerCopy
+        case .protected: stage(.protected); return .uncertain
         default: return .uncertain
         }
     }
-    static func live(_ text: String, boardVersion: Int, permitted: @escaping () -> Bool = { true },
+    static func live(_ text: String, boardVersion: Int, phone:Bool=false, permitted: @escaping () -> Bool = { true },
                      stage:(Stage) -> Void = { _ in },
                      observe: ((FocusTarget, NSRange, Int) -> Void)? = nil) async -> Outcome {
         guard !Task.isCancelled, permitted(), !IsSecureEventInputEnabled() else { return .protected }
-        var focus = FocusTarget.current()
+        var unknown=false
+        var focus = FocusTarget.current(unknown:&unknown,phone:phone)
+        if phone && unknown { return .protected }
         focus?.permitted = permitted
         if focus?.sensitive == true { return .protected }
         let manual = FocusTarget.terminal(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "") || focus?.terminal == true
         if manual { focus = nil }
         let original = observe == nil ? nil : focus?.selection()
         let result = await withBackup(text, target:focus,stage:stage) {
-            if IsSecureEventInputEnabled() || FocusTarget.current()?.sensitive == true ||
+            if IsSecureEventInputEnabled() || FocusTarget.current(unknown:&unknown,phone:phone)?.sensitive == true ||
+               (phone && unknown) || IsSecureEventInputEnabled() ||
                !permitted() || Task.isCancelled { return .protected }
             return copy(text, board: .general, expected: boardVersion)
         }

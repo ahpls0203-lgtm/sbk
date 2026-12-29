@@ -4,6 +4,7 @@ import android.view.*;
 
 final class Pad extends View {
     final Phone phone;
+    private final Haptics haptics;
     private final float slop,density;
     private float x,y,sx,sy;
     private boolean dragging,second,moving,two,scrolling,interrupted;
@@ -13,6 +14,7 @@ final class Pad extends View {
     Pad(MainActivity app) {
         super(app);
         phone=app.phone;
+        haptics=app.haptics;
         density=getResources().getDisplayMetrics().density;
         slop=ViewConfiguration.get(app).getScaledTouchSlop();
         setContentDescription("Mac 触控板，单指移动或点按，双指滚动或点按右键，双击后拖选");
@@ -26,7 +28,9 @@ final class Pad extends View {
     }
     @Override public boolean performClick() {
         super.performClick();
-        return phone.pointer(Link.Action.LEFT_CLICK,0,0);
+        if(!phone.pointer(Link.Action.LEFT_CLICK,0,0)) return false;
+        haptics.touch(this,second?Haptics.Touch.TWICE:Haptics.Touch.TAP);
+        return true;
     }
     @Override public boolean onTouchEvent(MotionEvent e) {
         if(!phone.canPoint()){cancelGesture();return false;}
@@ -57,12 +61,14 @@ final class Pad extends View {
                 if(!moving && Math.hypot(nx-sx,ny-sy)<slop) return true;
                 moving=true;
                 if(two) {
+                    if(!scrolling) haptics.touch(this,Haptics.Touch.SCROLL);
                     scrolling=true;
                     if(!phone.pointer(Link.Action.SCROLL,(nx-x)/density,(ny-y)/density)) cancelGesture();
                 } else {
                     if(second && !dragging) {
                         if(!phone.pointer(Link.Action.DOWN,0,0)){cancelGesture();return true;}
                         dragging=true;
+                        haptics.touch(this,Haptics.Touch.GRAB);
                     }
                     if(!phone.pointer(Link.Action.MOVE,(nx-x)/density,(ny-y)/density)) cancelGesture();
                 }
@@ -72,10 +78,11 @@ final class Pad extends View {
                 interrupted=true;
                 lastTap=-1000;
                 if(two){
-                    if(!scrolling && e.getEventTime()-down<450) phone.pointer(Link.Action.RIGHT_CLICK,0,0);
+                    if(!scrolling && e.getEventTime()-down<450 && phone.pointer(Link.Action.RIGHT_CLICK,0,0))
+                        haptics.touch(this,Haptics.Touch.RIGHT);
                 } else if(dragging) {
                     dragging=false;
-                    phone.pointer(Link.Action.UP,0,0);
+                    if(phone.pointer(Link.Action.UP,0,0)) haptics.touch(this,Haptics.Touch.RELEASE);
                 } else if(!moving && e.getEventTime()-down<450) {
                     lastTap=e.getEventTime();tx=nx;ty=ny;
                     performClick();

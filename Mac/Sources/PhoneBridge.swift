@@ -4,6 +4,22 @@ import AVFoundation
 @MainActor
 final class PhoneBridge {
     var available: () -> Bool = { false }
+    // 只有经设备验证的手机听写走独立入口。触控、图片和普通剪贴仍要求完整权限。
+    var speechIssue: (() -> SpeechIssue?)?
+    var secure: () -> Bool = { false }
+    var fault: (SpeechIssue) -> Void = { _ in }
+    private var held = false
+    private func observeProtection() {
+        if !held && secure() { held = true; version = nil }
+    }
+    func protectWriting() {
+        if writing && !Task.isCancelled { held = true; version = nil }
+    }
+    private func speechAllowed() -> Bool {
+        observeProtection()
+        if let speechIssue { return speechIssue() == nil }
+        return available()
+    }
     var model: () async throws -> Bailian? = { nil }
     var board: () -> Int = { 0 }
     var imageBoard: () -> Int? = { nil }
@@ -17,7 +33,7 @@ final class PhoneBridge {
     var report: (String,Draft?) -> Void = { _,_ in }
     enum Feedback {
         case start, audio(AVAudioPCMBuffer), transcript(String), draining, prepared, working
-        case delivered(Outcome), failed, cancelled, disconnected
+        case delivered(Outcome), held, failed, cancelled, disconnected
     }
     var feedback:(Feedback) -> Void = { _ in }
     var usage: (String,Double) -> Void = { _,_ in }
@@ -65,7 +81,8 @@ final class PhoneBridge {
     func disconnect() {
         release()
         editorTicket = nil
-        let partial = latest.isEmpty ? nil : Draft(latest, partial:true)
+        observeProtection()
+        let partial = held || latest.isEmpty ? nil : Draft(latest, partial:true)
         let unknown = writing
         let busy = active || returning != nil
         returning?.cancel()
@@ -73,25 +90,55 @@ final class PhoneBridge {
         clear()
         original = ""
         version = nil
+        held = false
         if busy {
             feedback(unknown ? .delivered(.uncertain) : .disconnected)
             report(unknown ? "手机断开 · 写入结果未核验，不重试" : "手机断开 · 本次已中止",partial)
         }
     }
-    private func failed(_ id: String, reason:String? = nil) {
-        if id == current {
-            let partial = latest.isEmpty ? nil : Draft(latest, partial:true)
-            clear()
-            feedback(.failed)
-            report(reason ?? "手机处理未完成 · 未写入",partial)
+    private func failed(_ id: String, issue:SpeechIssue = .recognition) {
+        let code:String
+        switch issue {
+        case .phoneBusy: code="BUSY"
+        case .noFrames, .stalled, .silence: code="AUDIO"
+        case .quota, .limited: code="LIMIT"
+        case .access, .preparation: code="ACCESS"
+        case .network, .handshake, .timeout: code="NETWORK"
+        default: code="SPEECH"
         }
-        server?.send("fail " + id)
+        fault(issue)
+        if id == current {
+            observeProtection()
+            let partial = held || latest.isEmpty ? nil : Draft(latest, partial:true)
+            clear()
+            discardTicket()
+            feedback(.failed)
+            report("手机听写 · " + issue.rawValue + "，未写入",partial)
+        }
+        server?.send("fail " + id,body:Data(code.utf8))
+    }
+    private func discardTicket() {
+        original = ""; version = nil; held = false
+        returning?.cancel(); returning = nil
+    }
+    // REFUSED 兼容旧手机的保稿分支，附体只说明去向，不能冒充已备板或已写入。
+    private func keepOnPhone(_ id:String, polishing:Bool = false) {
+        let cause:SpeechIssue = held ? .phoneSecure : .phoneRisk
+        clear()
+        discardTicket()
+        fault(cause)
+        feedback(.held)
+        report(cause.rawValue,nil)
+        server?.send(polishing ? "fail "+id : "receipt "+id+" REFUSED",
+                     body:Data((cause == .phoneSecure ? "PHONE_ONLY":"PHONE_RISK").utf8))
     }
     private func timeout(_ id: String, _ seconds: Int) {
         idle?.cancel()
         idle = Task { [weak self] in
             try? await Task.sleep(for:.seconds(seconds))
-            if !Task.isCancelled, self?.current == id { self?.failed(id) }
+            if !Task.isCancelled, let self, self.current == id {
+                self.failed(id,issue:self.draining || self.audio == nil ? .timeout : self.samples == 0 ? .noFrames : .stalled)
+            }
         }
     }
     // 跨网只开放本连接听写及其后续投递。再由原协议验证票号、顺序和正文。
@@ -114,14 +161,14 @@ final class PhoneBridge {
             // 只在同网收音期间允许换焦。收尾、投递、编辑及等待下一帧时仍锁住触控。
             let pointing = audio != nil && !draining && ["MOVE","LEFT_CLICK","RIGHT_CLICK","DOWN","UP","SCROLL"].contains(f[1])
             let idle = !active && returning == nil && editorTicket == nil
-            if !(idle || pointing) || !available() || !pointer(f[1],x,y) { release(); server?.send("denied") }
+            if !(idle || pointing) || (pointing && held) || !available() || !pointer(f[1],x,y) { release(); server?.send("denied") }
             return true
         }
         guard f.count >= 2, let uuid = UUID(uuidString:f[1]) else { return false }
         let id = f[1]
         if f[0] == "cancel", f.count == 2, body.isEmpty {
-            if id == editorTicket { editorTicket = nil }
-            if id == current, !writing { clear(); feedback(.cancelled); report("手机已取消",nil) }
+            if id == editorTicket { editorTicket = nil; discardTicket() }
+            if id == current, !writing { clear(); discardTicket(); feedback(.cancelled); report("手机已取消",nil) }
             return true
         }
         if ["image","image-check","image-commit"].contains(f[0]) {
@@ -131,11 +178,11 @@ final class PhoneBridge {
         if f[0] == "audio" || f[0] == "finish" {
             if id != current { return used.contains(uuid) }
             guard f.count == 3, let sink = audio, !draining, Int(f[2]) == next,
-                  available() else { return false }
+                  speechAllowed() else { return false }
             if f[0] == "finish" {
                 endIntent = String(decoding:body,as:UTF8.self)
                 guard ["","ORIGINAL","EDIT","POLISH"].contains(endIntent) else { return false }
-                guard samples > 0 else { failed(id); return true }
+                guard samples > 0 else { failed(id,issue:.noFrames); return true }
                 release()
                 draining = true
                 feedback(.draining)
@@ -162,12 +209,17 @@ final class PhoneBridge {
             editorTicket = id
             return true
         }
-        guard current == nil else { failed(id); return true }
+        guard current == nil else { failed(id,issue:.phoneBusy); return true }
         if editorTicket != nil {
             guard f[0] == "send", f.count == 3, ["EDITED","REFINED"].contains(f[2]) else { return false }
             editorTicket = nil
         }
-        guard available() else { failed(id); return true }
+        let startRequest = f[0]=="start" && f.count==2 && body.isEmpty
+        let returningSpeech = (f[0]=="send" && f.count==3 && f[2] != "CLIPBOARD") || f[0]=="polish"
+        if startRequest || returningSpeech {
+            if startRequest { discardTicket() }
+            guard speechAllowed() else { failed(id,issue:speechIssue?() ?? .phoneBusy); return true }
+        } else if !available() { failed(id,issue:.phoneBusy); return true }
         release()
         returning?.cancel()
         returning = nil
@@ -179,7 +231,7 @@ final class PhoneBridge {
             timeout(id,15)
             return true
         }
-        if f[0] == "start", f.count == 2, body.isEmpty {
+        if startRequest {
             start(id)
             return true
         }
@@ -243,10 +295,10 @@ final class PhoneBridge {
     private func authorizedModel(_ id:String) async throws -> Bailian? {
         do {
             let client = try await model()
-            guard current == id, !Task.isCancelled, available() else { throw CancellationError() }
+            guard current == id, !Task.isCancelled, speechAllowed() else { throw CancellationError() }
             return client
         } catch {
-            if current == id { failed(id,reason:(error as? Notice)?.message) }
+            if current == id { failed(id,issue:(error as? Notice)?.issue ?? .preparation) }
             throw error
         }
     }
@@ -254,7 +306,7 @@ final class PhoneBridge {
         next = 0
         sequence = 0
         samples = 0
-        version = board()
+        version = held ? nil : board()
         original = ""
         let pipe = PCM.makeStream(bufferingPolicy:.bufferingOldest(250))
         audio = pipe.continuation
@@ -267,6 +319,7 @@ final class PhoneBridge {
                 try Task.checkCancellation()
                 let update: Update = { [weak self] value in
                     guard let self, self.current == id, self.latest != value else { return }
+                    self.observeProtection()
                     self.latest = value
                     self.feedback(.transcript(value))
                     self.sequence += 1
@@ -279,7 +332,8 @@ final class PhoneBridge {
                 }
                 else { value = try await LocalSpeech.recognize(pipe.stream, update:update) }
                 guard id == current else { return }
-                guard draining, !value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { failed(id); return }
+                guard speechAllowed() else { failed(id,issue:.suspended); return }
+                guard draining, !value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { failed(id,issue:.empty); return }
                 original = value
                 usage(value,Double(samples)/16000)
                 clear()
@@ -294,12 +348,13 @@ final class PhoneBridge {
                         feedback(.prepared)
                     }
                 }
-                report(endIntent == "EDIT" ? "已回传手机 · 待确认" : "已回传手机 · 等待指令",Draft(value,finalOnly:finalOnly))
+                report(endIntent == "EDIT" ? "已回传手机 · 待确认" : "已回传手机 · 等待指令",nil)
                 server?.send("final \(id) \(sequence+1)",body:Data(value.utf8))
-            } catch { if id == current { failed(id) } }
+            } catch { if id == current { failed(id,issue:(error as? Notice)?.issue ?? .recognition) } }
         }
     }
     private func polish(_ id: String,_ text: String) {
+        if held { keepOnPhone(id,polishing:true); return }
         feedback(.working)
         timeout(id,25)
         task = Task { [self] in
@@ -310,6 +365,8 @@ final class PhoneBridge {
                 else if let cloud = try await authorizedModel(id) { value = try await cloud.polish(text) }
                 else { value = try Refine.local(text) }
                 guard current == id else { return }
+                observeProtection()
+                if held { keepOnPhone(id,polishing:true);return }
                 clear()
                 feedback(.prepared)
                 report(value==text ? "手机稿已检查，无需改动" : "已回传手机预览",nil)
@@ -318,22 +375,44 @@ final class PhoneBridge {
         }
     }
     private func write(_ id: String,_ text: String,clipboard: Bool) {
+        if !clipboard && held { keepOnPhone(id); return }
         let expected = clipboard ? board() : (version ?? board())
         var draft = Draft(clipboard || original.isEmpty ? text : original,finalOnly:!clipboard && finalOnly)
         draft.text = text
         feedback(.working)
-        report("手机成稿 · 核验写入",draft)
+        report("手机成稿 · 核验写入",nil)
         task = Task { [self] in
             guard current == id else { return }
-            guard available() else { failed(id); return }
+            if !clipboard {
+                guard speechAllowed() else { failed(id,issue:.suspended);return }
+                if held { keepOnPhone(id); return }
+            }
+            guard available() else {
+                observeProtection()
+                if !clipboard && held { keepOnPhone(id) } else { failed(id,issue:.phoneBusy) }
+                return
+            }
             writing = true
             let result = await deliver(text,expected,clipboard)
             guard current == id else { return }
+            if !clipboard && result == .protected { observeProtection(); keepOnPhone(id); return }
+            if !clipboard && result == .uncertain {
+                observeProtection()
+                if held {
+                    clear()
+                    discardTicket()
+                    fault(.unverified)
+                    feedback(.delivered(.uncertain))
+                    report("写入待核对，草稿留在手机",nil)
+                    server?.send("receipt " + id + " UNKNOWN")
+                    return
+                }
+            }
             let (receipt,detail) = Self.receipt(result)
             clear()
-            if !clipboard { original = ""; version = nil }
+            if !clipboard { discardTicket() }
             feedback(.delivered(result))
-            report(result.explanation,nil)
+            report(result.explanation,draft)
             server?.send("receipt \(id) \(receipt)",body:Data(detail.utf8))
         }
     }

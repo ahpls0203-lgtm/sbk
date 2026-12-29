@@ -3,6 +3,12 @@ package local.sbk.mobile;
 import android.graphics.*;
 
 final class Glass {
+    // 悬浮玻璃用独立长短轴，绘制和离屏读回取同一套尺寸（dp）。
+    static final float SIDE_RADIUS=10.5f, SIDE_HALF_HEIGHT=38;
+    private static final float SIDE_ASPECT=SIDE_HALF_HEIGHT/SIDE_RADIUS;
+    private static float cap(float v,boolean vertical){
+        return Math.max(0,vertical?1-(1-Math.abs(v))*SIDE_ASPECT:2*Math.abs(v)-1);
+    }
     final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     final RectF rect = new RectF();
     private static final Shader.TileMode CLAMP=Shader.TileMode.CLAMP;
@@ -115,7 +121,7 @@ final class Glass {
     private final float[] mesh=new float[(SEGMENTS+1)*4];
     private final Matrix transform=new Matrix();
     private Bitmap skin;
-    private boolean skinNight;
+    private boolean skinNight,skinSide;
     private final Shader pearl=new LinearGradient(-20,0,20,0,
             new int[]{0x00fffbeb,0x43ffefdd,0xdcfffffc,0x4dfff9ee,0x00fffdf3},
             new float[]{0,.3f,.5f,.7f,1},CLAMP);
@@ -159,6 +165,10 @@ final class Glass {
         }
         rimColors[perimeter.length]=rimColors[0];
         Shader edge=new SweepGradient(0,0,rimColors,null);
+        if(vertical){
+            transform.setScale(SIDE_ASPECT*.5f,1);
+            edge.setLocalMatrix(transform);
+        }
         // 微光与亮芯走同一条实时轮廓。亮芯最后合成，避开玻璃白高光的冲淡。
         line(edge,vertical?5.1f:3.2f);
         paint.setAlpha(vertical?56:37);
@@ -174,11 +184,11 @@ final class Glass {
     private static float ease(float x){ x=Math.max(0,Math.min(1,x));return x*x*(3-2*x); }
     private static int byteValue(float x){ return Math.max(0,Math.min(255,Math.round(x))); }
     // 缓存透镜的光学表皮，中心透明。仅这一小块材质随轮廓拉伸，不取其他窗口像素。
-    private Bitmap surface(){
+    private Bitmap surface(boolean vertical){
         int n=144;
         int[] colors=new int[n*n*2];
         for(int j=0;j<n*2;j++){
-            float v=(j+.5f)/n-1, cap=Math.max(0,2*Math.abs(v)-1);
+            float v=(j+.5f)/n-1, cap=cap(v,vertical);
             for(int i=0;i<n;i++){
                 float u=(2*i+1f)/n-1, rr=(float)Math.sqrt(u*u+cap*cap);
                 if(rr>1) continue;
@@ -195,8 +205,20 @@ final class Glass {
                         .95f*soft((u+.38f)/.38f)*soft((v+.9f-.09f*u*u)/.048f)+
                         .34f*soft((u-.78f+.1f*v*v)/.08f)*soft((v-.33f)/.45f));
                 float a=.70f*ease((rr-.67f)/.32f)+.055f*fold+.095f*soft((d-1.86f)/1.08f);
+                if(vertical){
+                    // 只抬起玻璃肩部和侧壁。内折、亮唇都以实际圆弧为基准，中央仍透底。
+                    float shoulder=soft((Math.abs(v)-.735f)/.19f);
+                    float gleam=.5f+.5f*(float)Math.sin(5*v+u*2);
+                    float inside=soft((rr-.795f)/.084f);
+                    body-=.27f*inside*(.9f-.36f*gleam);
+                    a+=.30f*inside+.09f*shoulder*ease((rr-.59f)/.25f);
+                    shine=Math.min(1,shine+(.2f+.39f*shoulder+.22f*gleam)*soft((rr-.904f)/.044f)
+                            +.29f*shoulder*gleam*soft((rr-.68f)/.115f));
+                }
                 float reflection=(.26f+.70f*ease((rr-.23f)/.55f))*shine;
-                a=(a+(1-a)*reflection)*Math.min(1,.5f+d*n/26);
+                // 网格三角形边界不抗锯齿。竖键留一个透明纹素，再平滑过渡到内侧反射。
+                float coverage=vertical?ease((1-rr)*n*.5f-.5f):Math.min(1,.5f+d*n/26);
+                a=(a+(1-a)*reflection)*coverage;
                 float white=255*shine, f=1-shine;
                 colors[i*2*n+j]=Color.argb(byteValue(255*a),
                         byteValue(white+f*((dark?74:165)*body+53*sky+24*(1-nz)+46*prism)),
@@ -207,9 +229,10 @@ final class Glass {
         return Bitmap.createBitmap(colors,n*2,n,Bitmap.Config.ARGB_8888);
     }
     // 中间、肩部、端部只取真实先后包络，网格和轮廓共用一条截面。
-    private void contour(float power,float echo,float tip){
+    private void contour(float power,float echo,float tip,boolean vertical){
         shape.rewind();
         float end=54+2.55f*tip+1.08f*power, base=27+1.75f*power;
+        if(vertical) end*=SIDE_ASPECT*.5f;
         // 纹理列仍按原图均分。轮廓另按弧角取样，圆头处加密，避免等距截面切出平角。
         for(int i=0;i<=SEGMENTS;i++){
             float v=2f*i/SEGMENTS-1;
@@ -222,7 +245,7 @@ final class Glass {
         }
         for(int i=0;i<2*SEGMENTS;i++){
             float v=-(float)Math.cos(i*Math.PI/SEGMENTS);
-            float cap=Math.max(0,2*Math.abs(v)-1);
+            float cap=cap(v,vertical);
             float index=(v+1)*SEGMENTS/2;
             int k=Math.min(SEGMENTS-1,(int)index);
             int j=k*2,h=j+2*(SEGMENTS+1);
@@ -247,6 +270,11 @@ final class Glass {
     private final Matrix lightPosition=new Matrix();
     void touchLight(float x,float y) {
         lightPosition.setTranslate(94*(x-.5f),46*(y-.5f));
+        contact.setLocalMatrix(lightPosition);
+    }
+    void sideLight(float x,float y){
+        // 整个透明热区连续映到玻璃内，避免手指在边缘微移时光心被夹死。
+        lightPosition.setTranslate(54*(SIDE_ASPECT-.16f)*(x-.5f),50*(y-.5f));
         contact.setLocalMatrix(lightPosition);
     }
     private final Shader edge=new LinearGradient(-25,-55,28,55,
@@ -302,7 +330,7 @@ final class Glass {
         c.scale(.967f,.924f);
         c.clipPath(shape);
         if(vertical) c.rotate(-90);
-        c.scale(vertical?.5f:1,vertical?2:1);
+        c.scale(vertical?.5f:1,vertical?SIDE_ASPECT:1);
         float p=reduced?.37f:motion.center, aft=reduced?.37f:motion.echo,tip=reduced?.37f:motion.tip;
         float level=.76f+.24f*(.38f*p+.36f*aft+.26f*tip),thin=vertical?.53f:1;
         float light=level*.45f;
@@ -359,16 +387,17 @@ final class Glass {
         boolean active=motion!=null;
         boolean good=cue==Phone.Cue.VERIFIED && elapsedMs>=0 && elapsedMs<940;
         boolean warning=cue==Phone.Cue.COPIED || cue==Phone.Cue.CHECK ||
-                cue==Phone.Cue.FAILED || cue==Phone.Cue.NETWORK;
+                cue==Phone.Cue.FAILED || cue==Phone.Cue.NETWORK || cue==Phone.Cue.HELD;
         float p=active&&!reduced?motion.center:0, aft=active&&!reduced?motion.echo:0;
         float tip=active&&!reduced?motion.tip:0;
-        contour(p,aft,tip);
+        contour(p,aft,tip,vertical);
         c.save();
         c.translate(x,y);
         if(vertical) c.rotate(90);
-        c.scale(vertical?r*31/(13*54):r/27,r/27);
-        if(skin==null || skinNight!=dark){
-            skin=surface();
+        c.scale(r/27,r/27);
+        if(skin==null || skinNight!=dark || skinSide!=vertical){
+            skin=surface(vertical);
+            skinSide=vertical;
             skinNight=dark;
         }
         if(!vertical && backing!=null){
@@ -390,6 +419,10 @@ final class Glass {
         c.drawPath(shape,paint);
         fill(Color.WHITE);
         c.drawBitmapMesh(skin,SEGMENTS,1,mesh,0,null,0,paint);
+        if(vertical){
+            stroke(dark?0xa6cee9ff:0x955481a2,27/r);
+            c.drawPath(shape,paint);
+        }
         if(active && !draining && cue==null) tide(c,motion,vertical,reduced);
         if(active||draining){
             boolean colorful=active && !draining && cue==null && !reduced && motion.energy>0;
@@ -403,8 +436,8 @@ final class Glass {
             // 折光只沿两侧内壁掠向端部，中央仍透出原底。
             for(int side=-1;side<=1;side+=2){
                 glint(c,side*5,-side*(24+4*p),34,.14f+.68f*p);
-                glint(c,side*25,-side*(24+2*aft),31,.64f*aft);
-                glint(c,side*46,-side*18,24,.67f*tip);
+                glint(c,side*(vertical?60:25),-side*(24+2*aft),31,.64f*aft);
+                glint(c,side*(vertical?87:46),-side*18,24,.67f*tip);
             }
             if(colorful) spectrum(c,motion,vertical);
         }
@@ -416,13 +449,13 @@ final class Glass {
             float amount=reduced?.69f:ease(elapsedMs/80f)*(1-ease((elapsedMs-320)/620f));
             float position=reduced?.62f:ease(elapsedMs/720f);
             transform.setRotate(24);
-            transform.postTranslate(-56+117*position,0);
+            transform.postTranslate((-56+117*position)*(vertical?SIDE_ASPECT*.5f:1),0);
             pearl.setLocalMatrix(transform);
             shade(pearl);
             paint.setAlpha(byteValue(amount*255));
             c.drawPath(shape,paint);
         } else if(warning){
-            int tint=cue==Phone.Cue.COPIED?0xfffaad43:cue==Phone.Cue.CHECK?0xff8ab5cf:0xffea635a;
+            int tint=cue==Phone.Cue.COPIED?0xfffaad43:cue==Phone.Cue.CHECK||cue==Phone.Cue.HELD?0xff8ab5cf:0xffea635a;
             stroke(alpha(tint,218),1.6f);
             c.drawPath(shape,paint);
             fill(alpha(tint,72));
@@ -434,7 +467,10 @@ final class Glass {
     void receipt(Canvas c,float x,float y,float r,Phone.Cue cue) {
         float q=r/42f;
         stroke(dark?Color.WHITE:0xff0b3159,3.4f*q);
-        if(cue==Phone.Cue.COPIED){
+        if(cue==Phone.Cue.HELD){
+            c.drawRoundRect(x-10*q,y-17*q,x+10*q,y+17*q,4*q,4*q,paint);
+            c.drawLine(x-3*q,y+11*q,x+3*q,y+11*q,paint);
+        } else if(cue==Phone.Cue.COPIED){
             c.drawRoundRect(x-7*q,y-18*q,x+15*q,y+9*q,4*q,4*q,paint);
             c.drawLine(x-15*q,y-8*q,x-15*q,y+17*q,paint);
             c.drawLine(x-15*q,y+17*q,x+6*q,y+17*q,paint);

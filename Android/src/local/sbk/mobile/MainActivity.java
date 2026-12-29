@@ -28,6 +28,7 @@ public class MainActivity extends Activity implements Phone.UI {
     Home home;
     Phone phone;
     private Cues cues;
+    final Haptics haptics=new Haptics();
     private boolean soundEnabled;
     private Phone.Mode lastMode;
     private final Consumer<Boolean> blurListener=this::updateGlass;
@@ -114,6 +115,7 @@ public class MainActivity extends Activity implements Phone.UI {
     private final BroadcastReceiver screenOff=new BroadcastReceiver(){
         @Override public void onReceive(Context context, Intent intent){
             if(Intent.ACTION_SCREEN_OFF.equals(intent.getAction())){
+                haptics.reset();
                 cues.silence();
                 ui.removeCallbacks(reconnect);
                 home.resetTouch();
@@ -157,6 +159,7 @@ public class MainActivity extends Activity implements Phone.UI {
         cues=new Cues(this);
         soundEnabled=getPreferences(MODE_PRIVATE).getBoolean("sounds",true);
         if(!reuse) phone=new Phone(link,createCapture(),this);
+        haptics.enable(getPreferences(MODE_PRIVATE).getBoolean("haptics",true));
         home=new Home(this);
         setContentView(home);
         refreshTheme();
@@ -201,7 +204,7 @@ public class MainActivity extends Activity implements Phone.UI {
     }
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
-        if(!focused){ cancelImage("已取消图片传输"); if(home!=null) home.resetTouch(); }
+        if(!focused){ haptics.reset(); cancelImage("已取消图片传输"); if(home!=null) home.resetTouch(); }
     }
     boolean allowSide(){
         return foreground && !isFinishing() && !isDestroyed() && unlocked() &&
@@ -224,6 +227,7 @@ public class MainActivity extends Activity implements Phone.UI {
     }
     @Override protected void onPause() {
         foreground=false;
+        haptics.reset();
         cues.close();
         Bubble.cancelRequest(this);
         ui.removeCallbacks(reconnect);
@@ -452,6 +456,7 @@ public class MainActivity extends Activity implements Phone.UI {
     private int neutral(){return dark()?0xff1c3859:0xffe1edff;}
     private void styleSwitch(Switch control){
         int[][] states={{android.R.attr.state_checked},{}};
+        control.setHapticFeedbackEnabled(false);
         control.setMinHeight(dp(48));
         control.setTextColor(home.glass.ink());
         control.setTextSize(16);
@@ -474,7 +479,10 @@ public class MainActivity extends Activity implements Phone.UI {
         int base=main?home.glass.primary():neutral();
         button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x357bbfff),surface(base,24),null));
         if(main) button.setTextColor(home.glass.onPrimary());
-        button.setOnClickListener(v->handler.run());
+        button.setOnClickListener(v->{
+            haptics.touch(v,main?Haptics.Touch.ACCEPT:Haptics.Touch.TAP);
+            handler.run();
+        });
         button.setFocusable(true);
         return button;
     }
@@ -493,6 +501,17 @@ public class MainActivity extends Activity implements Phone.UI {
     }
     private void showSheet(String title,LinearLayout column,boolean main){
         ScrollView scroll=new ScrollView(this){
+            private boolean edge;
+            @Override public boolean onTouchEvent(MotionEvent e){
+                if(e.getActionMasked()==MotionEvent.ACTION_DOWN) edge=false;
+                return super.onTouchEvent(e);
+            }
+            @Override protected boolean overScrollBy(int dx,int dy,int x,int y,int rx,int ry,int mx,int my,boolean touch){
+                boolean hit=touch && ry>0 && (y+dy<0 || y+dy>ry);
+                if(hit && !edge) haptics.touch(this,Haptics.Touch.EDGE);
+                edge=hit;
+                return super.overScrollBy(dx,dy,x,y,rx,ry,mx,my,touch);
+            }
             @Override protected void onMeasure(int w,int h){
                 int available=home.settingsHeight()-dp(8);
                 if(main && available>0) h=MeasureSpec.makeMeasureSpec(Math.min(available,
@@ -798,17 +817,31 @@ public class MainActivity extends Activity implements Phone.UI {
         styleSwitch(sound);
         sound.setChecked(soundEnabled);
         sound.setOnCheckedChangeListener((button,on)->{
+            haptics.touch(column,on?Haptics.Touch.TOGGLE_ON:Haptics.Touch.TOGGLE_OFF);
             getPreferences(MODE_PRIVATE).edit().putBoolean("sounds",on).apply();
             soundEnabled=on;
             if(on) cues.prepare(); else cues.close();
         });
         column.addView(sound);
+        Switch feedback=new Switch(this);
+        feedback.setText("触感反馈");
+        styleSwitch(feedback);
+        feedback.setChecked(haptics.enabled());
+        feedback.setOnCheckedChangeListener((button,on)->{
+            getPreferences(MODE_PRIVATE).edit().putBoolean("haptics",on).apply();
+            haptics.enable(on);
+            if(on) haptics.touch(column,Haptics.Touch.TOGGLE_ON);
+        });
+        column.addView(feedback);
         Switch floating=new Switch(this);
         floating.setText("悬浮听写");
         styleSwitch(floating);
         floating.setMinHeight(dp(62));
         floating.setChecked(Bubble.visible);
-        floating.setOnCheckedChangeListener((button,enabled)->{sheet.dismiss();Bubble.toggle(this,enabled);});
+        floating.setOnCheckedChangeListener((button,enabled)->{
+            haptics.touch(column,enabled?Haptics.Touch.TOGGLE_ON:Haptics.Touch.TOGGLE_OFF);
+            sheet.dismiss();Bubble.toggle(this,enabled);
+        });
         column.addView(floating);
         column.addView(text("轻点竖键开录，再点发送原文。临时断线或锁屏会停采，重连或解锁后仅待机。可从通知停止，手动断开或撤权后需重新开启。",13,true));
         TextView detail=text(blurred?"壁纸模糊随系统调整":"已使用柔和底色，系统未开启窗口模糊",13,true);

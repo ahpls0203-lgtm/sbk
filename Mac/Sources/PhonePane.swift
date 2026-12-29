@@ -56,6 +56,14 @@ final class PhonePane: NSObject, NSWindowDelegate {
     init(_ session: Session) {
         self.session = session
         super.init()
+        bridge.speechIssue = { [weak self] in
+            guard let self, self.session.allowed(), !self.session.blocked,
+                  self.server?.connected == true else { return .suspended }
+            if self.session.running { return .phoneBusy }
+            return self.session.cloudHint == nil ? nil : .preparation
+        }
+        bridge.secure = { IsSecureEventInputEnabled() }
+        bridge.fault = { [weak self] issue in self?.session.onFault(issue) }
         bridge.available = { [weak self] in
             guard let self, self.session.allowed(), self.server?.connected == true, !self.session.running,
                   !IsSecureEventInputEnabled() else { return false }
@@ -79,7 +87,8 @@ final class PhonePane: NSObject, NSWindowDelegate {
         }
         bridge.deliver = { [weak self] text, version, clipboard in
             guard let self, self.server?.connected == true else { return .protected }
-            return await self.session.write(text,id:UUID(),boardVersion:version,learn:!clipboard)
+            return await self.session.write(text,id:UUID(),boardVersion:version,learn:!clipboard,phone:!clipboard,
+                                            onProtected:self.bridge.protectWriting)
         }
         bridge.pointer = { [weak self] in self?.session.allowed() == true && self?.pad.perform($0,$1,$2) == true }
         bridge.release = { [weak self] in self?.pad.release() }
@@ -111,6 +120,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
             case .draining: opening = false; hud.pause(now:now)
             case .working: hud.begin(now,message:"处理中")
             case .prepared: hud.end("已返回手机，尚未写入",now:now,symbol:.stored)
+            case .held: hud.end("稿件留在手机",now:now,symbol:.stored)
             case .delivered(let outcome):
                 hud.end(Session.deliveryHint(outcome),verified:outcome == .verified,now:now,
                         attention:outcome.needsAttention,symbol:Session.mark(outcome))
@@ -134,6 +144,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
         case .cancelled: return .cancel
         case .failed: return .failed
         case .disconnected: return .network
+        case .held: return .stored
         case .start, .audio, .transcript, .draining, .working, .prepared: return nil
         }
     }
