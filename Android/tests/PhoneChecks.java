@@ -84,6 +84,18 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
         phone.sideTap();stream.level(.3f);id=phone.pending;
         status(Status.OFFLINE);status(Status.READY);phone.transcript(id,2,"旧句",true);
         check(!active && starts==6 && deliveries==1,"断链停采，恢复不重录不重发");
+        phone.sideTap();stream.level(.6f);id=phone.pending;
+        phone.transcript(id,1,"上半句",false);
+        phone.background();status(Status.OFFLINE);
+        phone.sideTap();remote=true;status(Status.CONNECTING);phone.sideTap();
+        status(Status.READY);phone.transcript(id,2,"迟到终稿",true);
+        check(!active && starts==7 && deliveries==1 && phone.recovery.equals("上半句"),
+              "锁屏留稿，等待连接的点按不可在跨网就绪后补录");
+        phone.sideTap();stream.level(.5f);phone.sideTap();
+        phone.transcript(phone.pending,1,"新句",true);id=phone.pending;
+        status(Status.OFFLINE);status(Status.READY);phone.delivered(id,Result.VERIFIED);
+        check(!active && starts==8 && deliveries==2 && phone.draftReview(0)==Phone.Review.CHECK &&
+              phone.recovery.equals("新句"),"回执前换网只留核对稿，不补送不追认旧回执");
     }
     void receiptCues(){
         phone.attach();
@@ -146,6 +158,14 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
         phone.record();phone.end(Phone.End.POLISH);phone.transcript(phone.pending,1,"预览",true);
         phone.refined(phone.pending,"预览。");phone.confirm();
         check(deliveries==3 && via==Source.REFINED && body.equals("预览。"),"跨网本轮润色可送");
+        phone.delivered(phone.pending,Result.VERIFIED);
+        phone.record();phone.end(Phone.End.POLISH);phone.transcript(phone.pending,1,"原句",true);
+        phone.refined(phone.pending,"预览。");phone.edit("修订稿");status(Status.OFFLINE);
+        check(phone.keepDraft(),"断网预览可暂存");
+        phone.dismissEditor();phone.recover();status(Status.READY);phone.confirm();
+        check(deliveries==3 && phone.keepDraft() && phone.text.equals("修订稿"),"预览恢复不跨网投递");
+        status(Status.OFFLINE);remote=false;status(Status.READY);phone.dismissEditor();
+        check(phone.mode==Phone.Mode.EDITING && phone.text.equals("原句"),"同网恢复预览仍可取原文");
         phone.close();
     }
     void run(){

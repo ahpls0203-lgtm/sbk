@@ -50,9 +50,9 @@ final class Phone implements Link.Events {
     Review review=Review.NONE;
     // 在内存中按稿保留。只有主动取出的那一稿进入编辑，下一句的成功回执不能清掉旧稿。
     private static final class Draft {
-        final String text;
+        final String text,raw;
         final Review review;
-        Draft(String text,Review review){ this.text=text; this.review=review; }
+        Draft(String text,String raw,Review review){ this.text=text; this.raw=raw; this.review=review; }
     }
     private final ArrayList<Draft> drafts=new ArrayList<>();
     int draftCount(){ return drafts.size(); }
@@ -150,6 +150,11 @@ final class Phone implements Link.Events {
         change(Mode.PREVIEW);
     }
     void edit(String value) { if(editing()) text=value; }
+    boolean keepDraft(){return editing() && (needsLocal() || !ready()) && !empty(text);}
+    void dismissEditor(){
+        if(!editing()) return;
+        if(mode==Mode.PREVIEW && !keepDraft()) raw(); else cancel();
+    }
     void raw() {
         if(mode!=Mode.PREVIEW) return;
         text=original;
@@ -254,7 +259,8 @@ final class Phone implements Link.Events {
     }
     private void restore() {
         if(!(mode==Mode.SENDING && sending==Link.Source.CLIPBOARD) && !empty(text)){
-            drafts.add(0,new Draft(text,review));
+            boolean preview=mode==Mode.PREVIEW || mode==Mode.SENDING && sending==Link.Source.REFINED;
+            drafts.add(0,new Draft(text,preview?original:null,review));
             recovery=text;
         }
         review=Review.NONE;
@@ -297,8 +303,9 @@ final class Phone implements Link.Events {
         Draft draft=drafts.remove(index);
         recovery=drafts.isEmpty()?"":drafts.get(0).text;
         review=draft.review;
-        original=text=draft.text;
-        change(Mode.EDITING);
+        text=draft.text;
+        original=draft.raw==null?text:draft.raw;
+        change(draft.raw==null?Mode.EDITING:Mode.PREVIEW);
     }
     private void finishEditing(){
         if(editorTicket!=null && ready()) link.cancel(editorTicket);

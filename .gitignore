@@ -33,6 +33,13 @@ __pycache__/
 *.zip
 *.dmg
 
+# 站点地址和配对材料仅用于指定私用安装包
+endpoint.txt
+言漾线路指纹.txt
+route.txt
+test-id
+test-permit
+
 # 仅保留可复用的图稿源
 /output/*
 !/output/图稿源文件/

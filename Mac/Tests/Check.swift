@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import AudioToolbox
+import Network
 
 @MainActor
 private final class Probe: WriteTarget {
@@ -127,6 +128,12 @@ enum Check {
         }
         try require((9...11).contains(HUD.shakeOffset(at:0.035)) && HUD.shakeOffset(at:0.105) < -6 &&
                     HUD.shakeOffset(at:0.35) == 0 && HUD.shakeOffset(at:1) == 0, "有稿未直写提示短震并归位")
+        try require(DirectServer.fingerprint(String(repeating:"A",count:43)) ==
+                    "0f007385b6f9d4b7eeb2748605afe1a984a0a3bfa3f014d09e2a784ce9e5cd1a" &&
+                    DirectServer.fingerprint("非线路") == nil, "线路指纹只计算原始 ASCII 串")
+        try require(DirectServer.issue(NWError.posix(.EADDRINUSE)).contains("端口") &&
+                    DirectServer.issue(NWError.posix(.EPERM)).contains("本地网络") &&
+                    DirectServer.issue(NWError.posix(.EADDRNOTAVAIL)).contains("地址"), "区分端口、权限与地址")
         try require(PhoneBridge.remoteAllows(["start","id"],hasDraft:false) &&
                     PhoneBridge.remoteAllows(["send","id","EDITED"],hasDraft:true) &&
                     !PhoneBridge.remoteAllows(["send","id","EDITED"],hasDraft:false) &&
@@ -1143,6 +1150,13 @@ enum Check {
     }
 
     static func all() async throws {
+        try require(try await PeerIdentity.background { !Thread.isMainThread },"配对准备不占用主线程")
+        let cancelled=Task { try await PeerIdentity.background { true } }
+        cancelled.cancel()
+        do {
+            _ = try await cancelled.value
+            throw Notice("自检失败 · 已取消的连接不能返回就绪")
+        } catch is CancellationError {}
         try controls()
         try controlsAndEvents()
         try writing()

@@ -188,7 +188,7 @@ final class Home extends FrameLayout {
         menu.setAccessibilityDelegate(delegate);
         tail=chip("↓  回到最新",v->{lookback=false; toEnd();});
         tail.setContentDescription("回到最新");
-        discard=chip("取消",v->{if(phone.mode==Phone.Mode.PREVIEW) phone.raw(); else phone.cancel();});
+        discard=chip("取消",v->phone.dismissEditor());
         confirm=chip("发送到 Mac",v->phone.confirm());
         scroll.setOnTouchListener((v,event)->{
             int a=event.getActionMasked();
@@ -272,8 +272,7 @@ final class Home extends FrameLayout {
     }
     private void refreshDiscard(){
         if(!phone.editing()) return;
-        String title=phone.mode==Phone.Mode.PREVIEW?"用原文":
-                (phone.needsLocal() || !phone.ready()) && !phone.text.trim().isEmpty()?"暂存":"取消";
+        String title=phone.keepDraft()?"暂存":phone.mode==Phone.Mode.PREVIEW?"用原文":"取消";
         if(!title.contentEquals(discard.getText())) discard.setText(title);
     }
     void update(){

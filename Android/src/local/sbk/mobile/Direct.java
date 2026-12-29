@@ -17,7 +17,8 @@ final class Direct implements Link {
         default String relay(){ return ""; }
         default void relay(String record) {}
     }
-    static final String RELAY="relay";
+    static final String RELAY="relay", AUTO="auto";
+    static final String UNREGISTERED="线路未登记，请核对线路指纹";
     private final Wire.RelaySite site;
     private String routeId="";
     private final Identity identity;
@@ -46,11 +47,24 @@ final class Direct implements Link {
     String route(){return route;}
     boolean canRelay(){ return paired() && !routeId.isEmpty() && site!=null; }
     boolean hasSite(){ return site!=null; }
-    public boolean voiceOnly(){ return !route.isEmpty(); }
-    String routeName(){ return route.isEmpty()?"同网直连":RELAY.equals(route)?"跨网":"自管远程"; }
+    public boolean voiceOnly(){
+        Session connection=active;
+        if(AUTO.equals(route)) return connection==null || !connection.remote.isEmpty();
+        return !route.isEmpty();
+    }
+    String routeName(){
+        if(AUTO.equals(route)) return active==null?"同网优先，跨网备用":voiceOnly()?"跨网备用":"同网直连 · 跨网备用";
+        return route.isEmpty()?"同网直连":RELAY.equals(route)?"跨网":"自管远程";
+    }
+    boolean preferLocal(String mode){
+        if(active==null || !active.remote.isEmpty() || state!=Status.READY ||
+                !(mode.isEmpty() || (AUTO.equals(mode) && canRelay()))) return false;
+        route=mode;
+        return true;
+    }
     boolean route(String destination){
         if(closed || active!=null || !paired() || destination==null ||
-                (RELAY.equals(destination) ? !canRelay() : !destination.isEmpty() && !Wire.validRoute(destination))) return false;
+                ((RELAY.equals(destination) || AUTO.equals(destination)) ? !canRelay() : !destination.isEmpty() && !Wire.validRoute(destination))) return false;
         route=destination;
         return true;
     }
@@ -67,16 +81,24 @@ final class Direct implements Link {
         Wire.Peer peer;
         try { peer=new Wire.Peer(pair?invitation:identity.saved(),pair); }
         catch(IOException bad){ change(state,pair?"配对码无效，请重新扫描":"地址无效，请解除后重新配对"); return; }
-        Session fresh=new Session(peer,pair?"":route);
+        connect(peer,pair || AUTO.equals(route)?"":route);
+    }
+    private void connect(Wire.Peer peer,String destination){
+        Session fresh=new Session(peer,destination);
         active=fresh;
-        change(Status.CONNECTING,pair?"正在核对 Mac 身份":"正在连接 Mac");
+        change(Status.CONNECTING,!peer.token.isEmpty()?"正在核对 Mac 身份":
+                RELAY.equals(destination)?"正在连接跨网线路":"正在连接 Mac");
         new Thread(fresh,"voicepen-direct").start();
     }
-    void disconnect(){
+    void disconnect(){ disconnect(""); }
+    void networkChanged(){
+        if(paired() && active!=null) disconnect("网络已切换，等待重新连接");
+    }
+    private void disconnect(String reason){
         Session old=active;
         active=null;
         if(old!=null) old.stop();
-        change(identity.saved().isEmpty()?Status.UNPAIRED:Status.OFFLINE,"");
+        change(identity.saved().isEmpty()?Status.UNPAIRED:Status.OFFLINE,reason);
     }
     void forget(){
         disconnect();
@@ -97,8 +119,12 @@ final class Direct implements Link {
         private volatile Thread pump;
         private volatile long lastRead;
         private final String remote;
+        private final boolean tryLocal;
         private final String rendezvous;
-        Session(Wire.Peer peer,String remote){ this.peer=peer; this.remote=remote; rendezvous=routeId; }
+        Session(Wire.Peer peer,String remote){
+            this.peer=peer;this.remote=remote;rendezvous=routeId;
+            tryLocal=remote.isEmpty() && AUTO.equals(route) && peer.token.isEmpty();
+        }
         private InetSocketAddress destination(){
             if(remote.isEmpty()) return new InetSocketAddress(peer.address,peer.port);
             int colon=remote.lastIndexOf(':');
@@ -124,7 +150,7 @@ final class Direct implements Link {
                 KeyPair key=identity.key(pairing);
                 if(ended) return;
                 boolean relay=RELAY.equals(remote);
-                if(relay) failure="跨网连接未完成，请确认 Mac 已切换到跨网";
+                if(relay) failure="跨网连接未完成，请确认 Mac 已开启跨网备用或跨网连接";
                 try(SSLSocket outer=relay?site.open():null){
                     if(relay){
                         socket=outer;
@@ -139,7 +165,8 @@ final class Direct implements Link {
                             if(!remote.isEmpty()) failure="无法连接自管远程，请检查地址、端口和转发服务";
                             InetSocketAddress target=destination();
                             if(ended) return;
-                            channel.connect(target,5000);
+                            channel.connect(target,tryLocal?1700:5000);
+                            if(tryLocal) channel.setSoTimeout(3200);
                         }
                         failure="Mac 身份未通过核验，请检查线路或重新配对";
                         channel.startHandshake();
@@ -185,6 +212,8 @@ final class Direct implements Link {
                         }
                     }
                 }
+            } catch(Wire.RelaySite.Unregistered denied){
+                failure=UNREGISTERED;
             } catch(IOException|GeneralSecurityException|RuntimeException ignored){
                 // 禁止把邀请、正文和密钥材料写入日志。
             } finally {
@@ -193,6 +222,11 @@ final class Direct implements Link {
                 ui.execute(()->{
                     if(active!=this || closed) return;
                     active=null;
+                    // 只有尚未就绪的同网尝试可在同一次连接内改走备用。活动会话必须先上报断开、停采保稿。
+                    if(tryLocal && state==Status.CONNECTING && AUTO.equals(route) && canRelay()){
+                        connect(peer,RELAY);
+                        return;
+                    }
                     change(identity.saved().isEmpty()?Status.UNPAIRED:Status.OFFLINE,message);
                 });
             }

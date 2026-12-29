@@ -29,9 +29,70 @@ public final class Bubble extends Service implements Phone.UI {
     private Phone.Mode previous;
     private String waitingFor,caption;
     private final Runnable timeout=()->{if(waitingFor!=null) phone.failed(waitingFor);};
+    private boolean sleeping,screenOff,soundEnabled;
+    private Link.Status lastStatus;
+    private int retries;
+    private MainActivity.NetworkWatch networks;
+    private final Runnable reconnect=this::connectIfNeeded;
     private final BroadcastReceiver screen=new BroadcastReceiver(){
-        @Override public void onReceive(Context c,Intent event){ shutdown(null); }
+        @Override public void onReceive(Context c,Intent event){
+            screenOff=Intent.ACTION_SCREEN_OFF.equals(event.getAction());
+            checkSession();
+        }
     };
+    // 前台与悬浮共用一个网络事件来源，切换界面时同一变更不能拆掉刚建立的新连接。
+    static boolean watches(Phone client){
+        return running!=null && running.phone==client && running.networks!=null && running.networks.active();
+    }
+    static boolean waitingNetwork(Phone client,MainActivity.NetworkWatch fallback){
+        MainActivity.NetworkWatch watch=watches(client)?running.networks:fallback;
+        return watch!=null && watch.unavailable();
+    }
+    private void connectIfNeeded(){
+        ui.removeCallbacks(reconnect);
+        if(running!=this || appVisible || sleeping || !permitted() || waitingNetwork(phone,null) ||
+           phone.status!=Link.Status.OFFLINE || !(phone.link instanceof Direct)) return;
+        ((Direct)phone.link).connect(null);
+    }
+    private void networkChanged(boolean changed){
+        if(running!=this || sleeping || !permitted() || !(phone.link instanceof Direct)) return;
+        if(appVisible){
+            MainActivity app=owner.get();
+            if(app!=null) app.networkChanged(changed);
+            return;
+        }
+        if(changed) ((Direct)phone.link).networkChanged();
+        if(phone.status==Link.Status.OFFLINE){ retries=0;connectIfNeeded(); }
+    }
+    // 只恢复仍由用户开启的这一个前台服务；不记忆点按，不恢复录音或上一笔发送。
+    private void checkSession(){
+        if(running!=this) return;
+        if(!authorized() || phone.status==Link.Status.UNPAIRED){
+            shutdown("权限或配对失效，悬浮听写已关闭");return;
+        }
+        boolean locked=screenOff || !unlocked();
+        if(locked==sleeping) return;
+        sleeping=locked;
+        ui.removeCallbacks(reconnect);
+        cancelTouch(bubble);
+        cue=null;
+        if(locked){
+            bubble.setVisibility(View.GONE);
+            cues.close();
+            phone.background();
+            if(phone.link instanceof Direct) ((Direct)phone.link).disconnect();
+            if(phone.pending!=null) phone.failed(phone.pending);
+        } else if(!appVisible){
+            if(soundEnabled) cues.prepare();
+            bubble.setVisibility(View.VISIBLE);
+            ui.post(reflow);
+            connectIfNeeded();
+        } else {
+            MainActivity app=owner.get();
+            if(app!=null) app.networkChanged(false);
+        }
+        notifyState();
+    }
     private boolean watching;
     static Phone shared(){ return running==null?null:running.phone; }
     static void cancelRequest(MainActivity app){if(request.get()==app) request.clear();}
@@ -44,6 +105,7 @@ public final class Bubble extends Service implements Phone.UI {
         if(b==null || b.phone!=app.phone) return;
         b.owner=new java.lang.ref.WeakReference<>(app);
         b.appVisible=true;
+        b.ui.removeCallbacks(b.reconnect);
         b.bubble.setVisibility(View.GONE);
         b.cues.close();
         b.ui.removeCallbacks(b.timeout);
@@ -55,14 +117,19 @@ public final class Bubble extends Service implements Phone.UI {
         Bubble b=running;
         if(b==null || b.phone!=app.phone) return false;
         if(b.owner.get()!=app) return true;
-        if(!b.permitted() || !b.phone.ready()){ b.shutdown(null); return false; }
+        b.checkSession();
+        if(running!=b) return false;
         b.appVisible=false;
         b.previous=null;
         b.cue=null;
-        if(app.getPreferences(MODE_PRIVATE).getBoolean("sounds",true)) b.cues.prepare();
-        b.bubble.setVisibility(View.VISIBLE);
-        b.ui.post(b.reflow);
+        b.soundEnabled=app.getPreferences(MODE_PRIVATE).getBoolean("sounds",true);
+        if(!b.sleeping){
+            if(b.soundEnabled) b.cues.prepare();
+            b.bubble.setVisibility(View.VISIBLE);
+            b.ui.post(b.reflow);
+        }
         b.phone.present(b);
+        b.connectIfNeeded();
         return true;
     }
     static boolean detach(MainActivity app){
@@ -164,14 +231,17 @@ public final class Bubble extends Service implements Phone.UI {
         try { app.startForegroundService(new Intent(app,Bubble.class).putExtra("request",++token)); }
         catch(RuntimeException ex){ request.clear(); app.problem("系统未允许悬浮听写"); }
     }
-    private boolean permitted(){
+    private boolean permitted(){ return !screenOff && unlocked() && authorized(); }
+    private boolean unlocked(){
         KeyguardManager lock=getSystemService(KeyguardManager.class);
         PowerManager power=getSystemService(PowerManager.class);
+        return lock!=null && !lock.isKeyguardLocked() && power!=null && power.isInteractive();
+    }
+    private boolean authorized(){
         NotificationManager notices=getSystemService(NotificationManager.class);
         NotificationChannel channel=notices.getNotificationChannel(CHANNEL);
         return (Build.VERSION.SDK_INT<33 || checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)==
                 android.content.pm.PackageManager.PERMISSION_GRANTED) &&
-                lock!=null && !lock.isKeyguardLocked() && power!=null && power.isInteractive() &&
                 checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)==android.content.pm.PackageManager.PERMISSION_GRANTED &&
                 Settings.canDrawOverlays(this) && notices.areNotificationsEnabled() &&
                 channel!=null && channel.getImportance()!=NotificationManager.IMPORTANCE_NONE;
@@ -206,6 +276,8 @@ public final class Bubble extends Service implements Phone.UI {
             phone=app.phone;
             cues=new Cues(this);
             IntentFilter lock=new IntentFilter(Intent.ACTION_SCREEN_OFF);
+            lock.addAction(Intent.ACTION_USER_PRESENT);
+            lock.addAction(Intent.ACTION_SCREEN_ON);
             if(Build.VERSION.SDK_INT>=33) registerReceiver(screen,lock,Context.RECEIVER_NOT_EXPORTED);
             else registerReceiver(screen,lock);
             watching=true;
@@ -215,6 +287,7 @@ public final class Bubble extends Service implements Phone.UI {
             Glass glass=new Glass(getResources().getDisplayMetrics().density);
             int size=Math.round(glass.d(65));
             bubble=new View(overlay){
+                private final Paint standby=new Paint(Paint.ANTI_ALIAS_FLAG);
                 @Override public WindowInsets onApplyWindowInsets(WindowInsets insets){
                     // 窗口内的 insets 可能已被裁成零。等这一轮布局完成后读取整屏有效范围。
                     ui.removeCallbacks(reflow);
@@ -254,6 +327,13 @@ public final class Bubble extends Service implements Phone.UI {
                     glass.liquid(canvas,getWidth()/2f,getHeight()/2f,glass.d(13),true,isPressed(),
                             live?motion:null,phone.busy() || phone.mode==Phone.Mode.RECORDING&&!live,
                             flash?cue:null,elapsed,reduced);
+                    if(!phone.ready() && !flash){
+                        float x=getWidth()/2f,y=getHeight()/2f;
+                        standby.setColor(0xc0573812);
+                        canvas.drawCircle(x,y,glass.d(5.5f),standby);
+                        standby.setColor(0xffffdb85);
+                        canvas.drawCircle(x,y,glass.d(4.1f),standby);
+                    }
                     if(!reduced && (live || flash && cue==Phone.Cue.VERIFIED)) postInvalidateOnAnimation();
                 }
             };
@@ -261,7 +341,14 @@ public final class Bubble extends Service implements Phone.UI {
             bubble.setSoundEffectsEnabled(false);
             bubble.setOnClickListener(v->{
                 if(running!=this || v!=bubble || appVisible || !v.isShown()) return;
-                if(!speechAllowed()){ shutdown("连接或权限失效，已关闭悬浮听写");return; }
+                checkSession();
+                if(running!=this || sleeping) return;
+                if(!phone.ready()){
+                    feedback(Phone.Cue.NETWORK);
+                    notice("正在等待连接，就绪后请再次点按");
+                    connectIfNeeded();
+                    return;
+                }
                 phone.sideTap();
             });
             bubble.setOnTouchListener((view,event)->touch(view,event,glass));
@@ -276,6 +363,7 @@ public final class Bubble extends Service implements Phone.UI {
             manager.addView(bubble,layout);
             running=this;
             visible=true;
+            networks=new MainActivity.NetworkWatch(this,ui,this::networkChanged);
             app.notice("悬浮听写已就绪，切到其他应用后轻点竖键开始");
             ui.post(watch);
         } catch(RuntimeException e){
@@ -288,18 +376,20 @@ public final class Bubble extends Service implements Phone.UI {
     private final Runnable watch=new Runnable(){
         public void run(){
             if(running!=Bubble.this) return;
-            if(!permitted() || !phone.ready()){
-                shutdown("权限或连接中断，悬浮听写已关闭");return;
-            }
+            checkSession();
+            if(running!=Bubble.this) return;
             if(!appVisible && phone.mode==Phone.Mode.RECORDING &&
                     SystemClock.uptimeMillis()-Math.max(started,lastAudio)>5000) phone.failed(phone.pending);
             ui.postDelayed(this,phone.mode==Phone.Mode.RECORDING?300:1000);
         }
     };
-    @Override public boolean speechAllowed(){return running==this && !appVisible && phone.ready() && permitted();}
+    @Override public boolean speechAllowed(){return running==this && !appVisible && !sleeping && phone.ready() && permitted();}
     private void notifyState(){
         if(running!=this) return;
-        String state=appVisible?"竖键已隐藏 · 切到其他应用后可用":
+        String state=sleeping?"锁屏暂停 · 解锁后需重新点按":
+                appVisible?"竖键已隐藏 · 切到其他应用后可用":
+                phone.link instanceof Direct && Direct.UNREGISTERED.equals(((Direct)phone.link).detail())?Direct.UNREGISTERED:
+                !phone.ready()?"等待连接 · 就绪后请再次点按":
                 phone.receiving()?"正在收音 · 再点竖键发送原文":
                 phone.mode==Phone.Mode.RECORDING?"正在准备 · 点按取消":
                 phone.mode==Phone.Mode.DRAINING?"收尾中 · 点按取消":
@@ -313,8 +403,16 @@ public final class Bubble extends Service implements Phone.UI {
     }
     @Override public void update(){
         if(running!=this || appVisible) return;
-        if(!phone.ready()){
-            ui.post(()->shutdown("Mac 已断开，悬浮听写已关闭"));return;
+        if(phone.status==Link.Status.UNPAIRED){ui.post(this::checkSession);return;}
+        if(lastStatus!=phone.status){
+            lastStatus=phone.status;
+            cancelTouch(bubble);
+            ui.removeCallbacks(reconnect);
+            if(phone.ready()){retries=0;cue=null;}
+        }
+        if(!sleeping && phone.status==Link.Status.OFFLINE && !ui.hasCallbacks(reconnect) && phone.link instanceof Direct){
+            ui.postDelayed(reconnect,1000L<<Math.min(5,retries));
+            retries=Math.min(5,retries+1);
         }
         if(previous!=phone.mode){
             previous=phone.mode;
@@ -428,6 +526,7 @@ public final class Bubble extends Service implements Phone.UI {
         stopSelf();
     }
     private void release(){
+        if(networks!=null){networks.close();networks=null;}
         if(running==this){
             running=null;
             visible=false;

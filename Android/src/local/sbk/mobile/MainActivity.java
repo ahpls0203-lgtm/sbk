@@ -38,32 +38,66 @@ public class MainActivity extends Activity implements Phone.UI {
     private boolean scanAfterGrant;
     private boolean sticky;
     private int retries;
-    private ConnectivityManager.NetworkCallback networks;
+    // 只跟随当前默认网络。新网络可先于旧网络的 onLost 到达，旧回调不能断掉新会话。
+    static final class NetworkWatch extends ConnectivityManager.NetworkCallback {
+        private final ConnectivityManager manager;
+        private final Consumer<Boolean> listener;
+        private Network current;
+        private boolean validated,registered,lost;
+        boolean active(){ return registered; }
+        boolean unavailable(){ return registered && lost; }
+        NetworkWatch(Context context,Handler handler,Consumer<Boolean> listener){
+            this.listener=listener;
+            manager=context.getSystemService(ConnectivityManager.class);
+            if(manager==null) return;
+            try {
+                current=manager.getActiveNetwork();
+                manager.registerDefaultNetworkCallback(this,handler);
+                registered=true;
+            } catch(RuntimeException ignored){ }
+        }
+        @Override public void onAvailable(Network network){
+            if(!registered) return;
+            boolean changed=current!=null && !network.equals(current);
+            current=network;
+            lost=false;
+            validated=false;
+            listener.accept(changed);
+        }
+        @Override public void onLost(Network network){
+            if(!registered || !network.equals(current)) return;
+            current=null;
+            lost=true;
+            validated=false;
+            listener.accept(true);
+        }
+        @Override public void onCapabilitiesChanged(Network network,NetworkCapabilities capabilities){
+            if(!registered || !network.equals(current)) return;
+            boolean next=capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+            if(next && !validated) listener.accept(false);
+            validated=next;
+        }
+        void close(){
+            if(!registered) return;
+            registered=false;
+            try {manager.unregisterNetworkCallback(this);} catch(RuntimeException ignored){}
+        }
+    }
+    private NetworkWatch networks;
     private void watchNetwork(){
-        ConnectivityManager manager=getSystemService(ConnectivityManager.class);
-        if(manager==null || networks!=null) return;
-        networks=new ConnectivityManager.NetworkCallback(){
-            private boolean validated;
-            private void recovered(){
-                if(networks!=this || !foreground || !sticky || !(link instanceof Direct) ||
-                        link.status()!=Link.Status.OFFLINE || !unlocked()) return;
-                retries=0;
-                resumeConnection();
-            }
-            @Override public void onAvailable(Network network){ validated=false;recovered(); }
-            @Override public void onCapabilitiesChanged(Network network,NetworkCapabilities capabilities){
-                boolean next=capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
-                if(next && !validated) recovered();
-                validated=next;
-            }
-        };
-        try {manager.registerDefaultNetworkCallback(networks,ui);}
-        catch(RuntimeException ex){networks=null;}
+        if(networks!=null) return;
+        networks=new NetworkWatch(this,ui,changed->{
+            if(!Bubble.watches(phone)) networkChanged(changed);
+        });
+    }
+    void networkChanged(boolean changed){
+        if(!sticky || !(link instanceof Direct) || !unlocked()) return;
+        Direct direct=(Direct)link;
+        if(changed) direct.networkChanged();
+        if(direct.status()==Link.Status.OFFLINE){ retries=0;resumeConnection(); }
     }
     private void unwatchNetwork(){
-        if(networks==null) return;
-        try { getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networks); }
-        catch(RuntimeException ignored){ }
+        if(networks!=null) networks.close();
         networks=null;
     }
     private final Runnable reconnect=this::resumeConnection;
@@ -131,7 +165,9 @@ public class MainActivity extends Activity implements Phone.UI {
             Direct direct=(Direct)link;
             SharedPreferences prefs=getPreferences(MODE_PRIVATE);
             if(direct.paired() && direct.binding().equals(prefs.getString("routePeer",""))){
-                if(prefs.getBoolean("useRelay",false)){
+                if(prefs.getBoolean("useBackup",false)){
+                    if(!direct.route(Direct.AUTO)) enableResume(false);
+                } else if(prefs.getBoolean("useRelay",false)){
                     if(!direct.route(Direct.RELAY)) enableResume(false);
                 } else if(prefs.getBoolean("useRemote",false) && !direct.route(prefs.getString("remote",""))) enableResume(false);
             }
@@ -183,6 +219,7 @@ public class MainActivity extends Activity implements Phone.UI {
     private void resumeConnection(){
         ui.removeCallbacks(reconnect);
         if(foreground && !isFinishing() && sticky && link instanceof Direct &&
+                !Bubble.waitingNetwork(phone,networks) &&
                 link.status()==Link.Status.OFFLINE && unlocked()) ((Direct)link).connect(null);
     }
     @Override protected void onPause() {
@@ -256,13 +293,14 @@ public class MainActivity extends Activity implements Phone.UI {
             retries=0;
             if(!sticky && link instanceof Direct) enableResume(true);
         } else if(foreground && sticky && link instanceof Direct && phone.status==Link.Status.OFFLINE){
-            boolean relay=Direct.RELAY.equals(((Direct)link).route());
+            String route=((Direct)link).route();
+            boolean relay=Direct.RELAY.equals(route) || Direct.AUTO.equals(route);
             if(retries<3 || relay){
                 ui.postDelayed(reconnect,1200L<<retries);
                 retries=Math.min(retries+1,5);
             }
         }
-        if(phone.status!=Link.Status.READY) Bubble.closeFor(this);
+        if(phone.status==Link.Status.UNPAIRED || !sticky) Bubble.closeFor(this);
         if(sheet!=null && sheet.isShowing() && pairing!=null) refreshPairing();
         String id=phone.busy()?phone.pending:null;
         if(!java.util.Objects.equals(waitingFor,id)) {
@@ -535,26 +573,30 @@ public class MainActivity extends Activity implements Phone.UI {
         getPreferences(MODE_PRIVATE).edit().putBoolean("resume",on).apply();
     }
     private void saveRoute(Direct direct,String destination,boolean forget){
-        boolean relay=Direct.RELAY.equals(destination);
-        if(!direct.paired() || (relay ? !direct.canRelay() : !destination.isEmpty() && !Wire.validRoute(destination))){
+        boolean relay=Direct.RELAY.equals(destination),backup=Direct.AUTO.equals(destination);
+        if(!direct.paired() || (relay || backup ? !direct.canRelay() : !destination.isEmpty() && !Wire.validRoute(destination))){
             notice("请输入域名或 IPv4 地址，端口范围为 1 至 65535");return;
         }
         if(!foreground || phone.busy() || phone.mode==Phone.Mode.RECORDING || !unlocked()) return;
         boolean reconnectNow=!forget || sticky;
-        Bubble.closeFor(this);
+        boolean keep=direct.preferLocal(destination);
         sheet.dismiss();pairing=null;
-        direct.disconnect();
-        if(!direct.route(destination)){ notice("线路未更改");return; }
+        if(!keep){
+            Bubble.closeFor(this);
+            direct.disconnect();
+            if(!direct.route(destination)){ notice("线路未更改");return; }
+        }
         SharedPreferences.Editor prefs=getPreferences(MODE_PRIVATE).edit();
         if(forget) prefs.remove("remote").remove("routePeer");
         else if(!destination.isEmpty()){
             prefs.putString("routePeer",direct.binding());
-            if(!relay) prefs.putString("remote",destination);
+            if(!relay && !backup) prefs.putString("remote",destination);
         }
-        prefs.putBoolean("useRelay",relay).putBoolean("useRemote",!relay && !destination.isEmpty()).apply();
+        prefs.putBoolean("useBackup",backup).putBoolean("useRelay",relay)
+                .putBoolean("useRemote",!backup && !relay && !destination.isEmpty()).apply();
         enableResume(reconnectNow);
         retries=0;
-        if(reconnectNow) direct.connect(null);
+        if(reconnectNow && !keep) direct.connect(null);
         settings();
     }
     private EditText routeField(String name,String value,boolean number){
@@ -598,7 +640,9 @@ public class MainActivity extends Activity implements Phone.UI {
         String hint;
         if(direct.canRelay()){
             row(column,local,action("切换到跨网",relay && !editing,()->saveRoute(direct,Direct.RELAY,false)));
-            hint="请在 Mac 同时切换到跨网。远程只提供听写和投递。";
+            row(column,action("同网优先，跨网备用",Direct.AUTO.equals(direct.route()) && !editing,
+                    ()->saveRoute(direct,Direct.AUTO,false)));
+            hint="请先在 Mac 开启跨网备用。同网不可用时会尝试跨网，仅听写和投递。";
         } else {
             row(column,local);
             hint=direct.hasSite()?"先同网连接一次预置相同站点的 Mac，再切换跨网。":"本版未配置跨网服务";
@@ -651,7 +695,7 @@ public class MainActivity extends Activity implements Phone.UI {
             default:
                 boolean online=phone.status==Link.Status.READY;
                 if(sticky){
-                    TextView note=text("回到前台时自动重连，断开后暂停。",13,true);
+                    TextView note=text("前台与悬浮待机会自动重连，手动断开后暂停。",13,true);
                     note.setPadding(0,dp(12),0,0);
                     pairing.addView(note);
                 }
@@ -662,7 +706,7 @@ public class MainActivity extends Activity implements Phone.UI {
                     pairing.removeAllViews();
                     row(pairing,action("保留",false,this::refreshPairing),action("确认解除",true,()->{
                         enableResume(false);
-                        try { direct.forget(); getPreferences(MODE_PRIVATE).edit().remove("remote").remove("routePeer").remove("useRemote").remove("useRelay").apply(); }catch(RuntimeException error){notice("未能解除，请重试");}
+                        try { direct.forget(); getPreferences(MODE_PRIVATE).edit().remove("remote").remove("routePeer").remove("useRemote").remove("useRelay").remove("useBackup").apply(); }catch(RuntimeException error){notice("未能解除，请重试");}
                     }));
                 }));
         }
@@ -721,7 +765,7 @@ public class MainActivity extends Activity implements Phone.UI {
         floating.setChecked(Bubble.visible);
         floating.setOnCheckedChangeListener((button,enabled)->{sheet.dismiss();Bubble.toggle(this,enabled);});
         column.addView(floating);
-        column.addView(text("切到其他应用，点竖键开录，再点一次发送原文。通知可随时停止，锁屏或断开连接即关闭。",13,true));
+        column.addView(text("轻点竖键开录，再点发送原文。临时断线或锁屏会停采，重连或解锁后仅待机。可从通知停止，手动断开或撤权后需重新开启。",13,true));
         TextView detail=text(blurred?"壁纸模糊随系统调整":"已使用柔和底色，系统未开启窗口模糊",13,true);
         detail.setPadding(0,0,0,dp(6));
         column.addView(detail);

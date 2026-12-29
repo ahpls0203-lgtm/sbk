@@ -132,6 +132,13 @@ final class Wire {
             socket.setTcpNoDelay(true);
             return socket;
         }
+        static final class Unregistered extends IOException {
+            private static final long serialVersionUID=1L;
+        }
+        static void acceptJoin(int answer) throws IOException {
+            if(answer=='-') throw new Unregistered();
+            if(answer!='+') throw new IOException();
+        }
         void join(SSLSocket outer,String route) throws IOException,GeneralSecurityException {
             decode(route,32);
             outer.connect(new InetSocketAddress(host,port),5000);
@@ -150,7 +157,7 @@ final class Wire {
             output.write(("VR1 P "+route+"\n").getBytes(StandardCharsets.US_ASCII));
             output.flush();
             outer.setSoTimeout(50000);
-            if(outer.getInputStream().read()!='+') throw new IOException();
+            acceptJoin(outer.getInputStream().read());
             outer.setSoTimeout(7000);
         }
     }

@@ -21,7 +21,20 @@ extension Data {
 }
 
 // 对等端固定完整自签证书。私钥和已批准的手机公钥只保存在本应用单独的钥匙串条目。
-struct PeerIdentity: Codable {
+struct PeerIdentity: Codable, Sendable {
+    // 钥匙串可能等待用户确认。后台只做阻塞操作，不持锁跨 await，也不在取消后接纳迟到结果。
+    static func background<T:Sendable>(_ operation:@escaping @Sendable () throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        let job = Task.detached(priority:.userInitiated) {
+            try Task.checkCancellation()
+            return try operation()
+        }
+        return try await withTaskCancellationHandler {
+            let result = try await job.value
+            try Task.checkCancellation()
+            return result
+        } onCancel: { job.cancel() }
+    }
     private let secret: Data
     private let certificate: Data
     var approved: Data?
@@ -87,6 +100,7 @@ struct PeerIdentity: Codable {
     static func load(resuming:Bool = false) throws -> PeerIdentity {
         VaultLane.lock.lock()
         defer { VaultLane.lock.unlock() }
+        try Task.checkCancellation()
         var request = query
         request[kSecReturnData as String] = true
         var result: CFTypeRef?
@@ -94,21 +108,32 @@ struct PeerIdentity: Codable {
         guard quiet >= 0 else { throw Notice("配对身份尚未解锁") }
         let code = SecItemCopyMatching(request as CFDictionary, &result)
         if resuming && !SBKQuietEnd(quiet) { throw Notice("请重新开启手机连接") }
-        if !resuming && code == errSecItemNotFound {
+        try Task.checkCancellation()
+        switch code {
+        case errSecItemNotFound:
+            guard !resuming else { throw Notice("未找到配对，请在同网开启连接并扫码") }
             let fresh = try PeerIdentity()
             try fresh.save()
             return fresh
+        case errSecUserCanceled: throw Notice("已取消钥匙串授权，可重新开启连接")
+        case errSecAuthFailed: throw Notice("授权未通过，请重试并允许访问配对身份")
+        case errSecInteractionNotAllowed,errSecNotAvailable: throw Notice("钥匙串尚未解锁，请解锁后重新开启同网连接")
+        case errSecSuccess: break
+        default: throw Notice("无法读取配对身份，请检查钥匙串权限后重试")
         }
-        guard code == errSecSuccess, let data = result as? Data else { throw Notice("请允许言漾 VoxRipple 访问手机配对身份") }
-        return try JSONDecoder().decode(Self.self, from: data)
+        guard let data = result as? Data, let identity = try? JSONDecoder().decode(Self.self, from:data)
+        else { throw Notice("配对身份无法读取，原记录已保留") }
+        return identity
     }
     func save() throws {
         VaultLane.lock.lock()
         defer { VaultLane.lock.unlock() }
+        try Task.checkCancellation()
         var request = Self.query
         let value = [kSecValueData as String: try JSONEncoder().encode(self)]
         var code = SecItemUpdate(request as CFDictionary, value as CFDictionary)
         if code == errSecItemNotFound {
+            try Task.checkCancellation()
             request.merge(value) { _,new in new }
             request[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
             code = SecItemAdd(request as CFDictionary, nil)
@@ -118,6 +143,7 @@ struct PeerIdentity: Codable {
     static func revoke() throws {
         VaultLane.lock.lock()
         defer { VaultLane.lock.unlock() }
+        try Task.checkCancellation()
         let code = SecItemDelete(query as CFDictionary)
         guard code == errSecSuccess || code == errSecItemNotFound else { throw Notice("未能移除配对身份，请重试") }
     }

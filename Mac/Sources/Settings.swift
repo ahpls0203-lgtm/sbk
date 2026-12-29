@@ -729,6 +729,9 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             guard let access else { return }
             do {
                 let key = try KeyInput.single(secret.stringValue)
+                // 配对授权可能长时间占用钥匙串。主线程不能等待，也不应先清除当前可用状态。
+                guard VaultLane.lock.try() else { info.stringValue="钥匙串正在使用，请稍后保存"; return }
+                defer { VaultLane.lock.unlock() }
                 access.invalidate()
                 secretChanged()
                 let generation = access.generation
@@ -821,6 +824,8 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         }
     }
     private func removeConfirmed() {
+        guard VaultLane.lock.try() else { info.stringValue="钥匙串正在使用，请稍后移除"; return }
+        defer { VaultLane.lock.unlock() }
         changedCandidate()
         access?.invalidate()
         secretChanged()

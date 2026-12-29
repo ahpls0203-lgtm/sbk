@@ -48,7 +48,16 @@ final class Loop implements Direct.Identity,Link.Events {
     }
     static void check(boolean ok){ if(!ok) throw new AssertionError(); }
     static String id(){return UUID.randomUUID().toString();}
+    static void checkJoin() throws IOException {
+        Wire.RelaySite.acceptJoin('+');
+        try { Wire.RelaySite.acceptJoin('-'); throw new AssertionError("线路未登记仍进入内层"); }
+        catch(Wire.RelaySite.Unregistered expected) { }
+        try { Wire.RelaySite.acceptJoin(-1); throw new AssertionError("站点已关闭仍进入内层"); }
+        catch(Wire.RelaySite.Unregistered wrong) { throw new AssertionError("旧站点关闭不等于未登记"); }
+        catch(IOException expected) { }
+    }
     void run() throws Exception {
+        checkJoin();
         byte[] audio=Files.readAllBytes(Paths.get(".build/phone.pcm"));
         Process mac=new ProcessBuilder(".build/PhoneLoop").redirectError(ProcessBuilder.Redirect.INHERIT).start();
         try(BufferedReader in=new BufferedReader(new InputStreamReader(mac.getInputStream(),StandardCharsets.UTF_8));
@@ -134,6 +143,7 @@ final class Loop implements Direct.Identity,Link.Events {
             link.connect(null); expect("offline");
             pair=retained;
             check(!link.route(Direct.RELAY));
+            check(!link.route(Direct.AUTO));
             check(link.route("127.0.0.1:"+fields[2]));
             check(!link.route("abc:70000"));
             link.connect(null); expect("ready");check("READY".equals(in.readLine()));
