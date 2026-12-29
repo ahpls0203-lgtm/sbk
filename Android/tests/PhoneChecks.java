@@ -168,6 +168,23 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
         check(phone.mode==Phone.Mode.EDITING && phone.text.equals("原句"),"同网恢复预览仍可取原文");
         phone.close();
     }
+    void history(){
+        phone.attach();status(Status.READY);
+        Phone.Draft evicted=null;
+        for(int i=0;i<13;i++){
+            phone.record();
+            phone.transcript(phone.pending,1,"片段"+Math.min(i,11),false);
+            phone.failed(phone.pending);
+            if(i==0) evicted=phone.draftAt(0);
+        }
+        check(phone.draftCount()==10 && !phone.recover(evicted),"最旧淘汰且过期行不可恢复");
+        Phone.Draft latest=phone.draftAt(0);
+        check(phone.recover(phone.draftAt(9)) && phone.text.equals("片段2"),"去重后恰留十条");
+        phone.edit("当前编辑");
+        check(!phone.recover(latest) && phone.text.equals("当前编辑"),"不可覆盖当前编辑");
+        phone.cancel();
+        check(phone.recover(latest) && phone.text.equals("片段11") && deliveries==0,"按原行恢复不投递");
+    }
     void run(){
         phone.attach();
         phone.record(); phone.clipboard("不可送");
@@ -345,5 +362,5 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
               Motion.offset(105)<-5 && Motion.offset(350)==0,"减动静止与短震归位");
         System.out.println("PASS 未配对保护、终稿与回执、迟到事件、手工编辑、润色预览、剪贴直送、断线与后台释放、声波流光");
     }
-    public static void main(String[] args){ new PhoneChecks().floating(); new PhoneChecks().receiptCues(); new PhoneChecks().remoteDrafts(); new PhoneChecks().run(); }
+    public static void main(String[] args){ new PhoneChecks().history(); new PhoneChecks().floating(); new PhoneChecks().receiptCues(); new PhoneChecks().remoteDrafts(); new PhoneChecks().run(); }
 }

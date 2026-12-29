@@ -30,6 +30,22 @@ final class PhonePane: NSObject, NSWindowDelegate {
     var sound:(Cue?) -> Void = { _ in }
     var active: Bool { bridge.active }
     var isOn: Bool { server != nil || preparing != nil }
+    // 每次听写开始时再读取整理偏好。已握手的收音来源和授权上下文不能被偷换。
+    func settingsSaved(from previous:Options) -> String? {
+        guard isOn else { return nil }
+        let next=session.options
+        guard previous.cloud == next.cloud, previous.workspace == next.workspace,
+              previous.configured == next.configured, session.cloudHint == nil,
+              session.allowed(), !session.blocked else {
+            stop()
+            status="服务或授权已变化，请重新开启手机连接"
+            draw()
+            return status
+        }
+        draw()
+        if server?.connected == true { return "手机连接已保留" }
+        return server?.paired == true ? "仍在等待手机连接" : nil
+    }
     var title: String {
         if preparing != nil { return removing ? "正在解除配对…" : "正在准备手机连接…" }
         guard let server else { return "连接手机…" }

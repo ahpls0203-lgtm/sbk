@@ -403,7 +403,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
             pane.apply = { [weak self] options in
                 guard let self, self.interactive, !self.session.running, !self.phone.active else { return nil }
                 self.session.checkListener()
-                self.phone.stop()
+                let previous = self.session.options
                 var next = options
                 next.terms = self.session.options.terms
                 next.usage = self.session.options.usage
@@ -413,10 +413,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
                 let issue = self.session.listenerIssue
                 self.session.configure(next,persist:true)
                 guard self.interactive else { return nil }
+                let connection = self.phone.settingsSaved(from:previous)
                 var saved = self.session.options
                 saved.listen = self.session.keys.active
                 if let warning = self.session.listenerIssue ?? issue { return (saved,warning) }
-                let status = self.session.cloudHint ?? self.session.listeningHint
+                let status = connection ?? self.session.cloudHint ?? self.session.listeningHint
                 return (saved, "已保存 · " + status)
             }
             pane.access = session.access

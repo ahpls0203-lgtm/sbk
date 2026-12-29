@@ -19,6 +19,10 @@ final class Direct implements Link {
     }
     static final String RELAY="relay", AUTO="auto";
     static final String UNREGISTERED="线路未登记，请核对线路指纹";
+    static final String WAITING="已到跨网站点，等待 Mac 接入（最多 12 秒）";
+    static final String NEGOTIATING="已会合，正在核对 Mac 身份";
+    static final String ABSENT="暂未等到 Mac，请在 Mac 开启跨网连接";
+    static final String SITE_ERROR="跨网站点连接失败，请检查网络或稍后重试";
     private final Wire.RelaySite site;
     private String routeId="";
     private final Identity identity;
@@ -104,7 +108,8 @@ final class Direct implements Link {
         Session fresh=new Session(peer,destination);
         active=fresh;
         change(Status.CONNECTING,!peer.token.isEmpty()?"正在核对 Mac 身份":
-                RELAY.equals(destination)?"正在连接跨网线路":"正在连接 Mac");
+                RELAY.equals(destination)?"正在连接跨网站点":"正在连接 Mac");
+        fresh.limitReconnect();
         new Thread(fresh,"voicepen-direct").start();
     }
     void disconnect(){ disconnect(""); }
@@ -138,6 +143,19 @@ final class Direct implements Link {
         private final String remote;
         private final boolean tryLocal;
         private final String rendezvous;
+        private java.util.Timer limit;
+        // DNS、建链和握手合计有界。首次扫码仍使用邀请本身的期限。
+        void limitReconnect(){
+            if(!RELAY.equals(remote) || !peer.token.isEmpty()) return;
+            limit=new java.util.Timer("voicepen-connect",true);
+            limit.schedule(new java.util.TimerTask(){
+                @Override public void run(){
+                    notifyCurrent(()->{
+                        if(state==Status.CONNECTING) disconnect(WAITING.equals(detail)?ABSENT:"连接超时，请检查网络并重试");
+                    });
+                }
+            },27000L);
+        }
         Session(Wire.Peer peer,String remote){
             this.peer=peer;this.remote=remote;rendezvous=peer.relayOnly()?peer.relayRoute:routeId;
             tryLocal=remote.isEmpty() && AUTO.equals(route) && peer.token.isEmpty();
@@ -150,6 +168,7 @@ final class Direct implements Link {
         void stop(){
             if(ended) return;
             ended=true;
+            if(limit!=null) limit.cancel();
             frames.clear();
             Thread writer=pump;
             if(writer!=null) writer.interrupt();
@@ -171,13 +190,15 @@ final class Direct implements Link {
                 }
                 if(ended) return;
                 boolean relay=RELAY.equals(remote);
-                if(relay) failure="跨网连接未完成，请确认 Mac 已开启跨网备用或跨网连接";
+                if(relay) failure=SITE_ERROR;
                 try(SSLSocket outer=relay?site.open():null){
                     if(relay){
                         socket=outer;
                         if(ended) return;
-                        site.join(outer,rendezvous);
+                        site.join(outer,rendezvous,()->notifyCurrent(()->change(Status.CONNECTING,WAITING)));
                         if(ended) return;
+                        failure="已会合，未能完成 Mac 握手，请重试";
+                        notifyCurrent(()->change(Status.CONNECTING,NEGOTIATING));
                     }
                     try(SSLSocket channel=Wire.socket(peer,outer)){
                         socket=channel;
@@ -223,6 +244,7 @@ final class Direct implements Link {
                         }
                         if(outer!=null) outer.setSoTimeout(7000);
                         channel.setSoTimeout(7000);
+                        if(limit!=null) limit.cancel();
                         lastRead=System.nanoTime();
                         pump=new Thread(()->write(out),"voicepen-writer");
                         pump.start();
@@ -248,6 +270,8 @@ final class Direct implements Link {
                 }
             } catch(Wire.RelaySite.Unregistered denied){
                 failure=UNREGISTERED;
+            } catch(Wire.RelaySite.WaitingExpired timeout){
+                failure=ABSENT;
             } catch(IOException|GeneralSecurityException|RuntimeException ignored){
                 // 禁止把邀请、正文和密钥材料写入日志。
             } finally {

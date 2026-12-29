@@ -10,9 +10,7 @@ import android.os.*;
 import android.util.Size;
 import android.view.*;
 import android.widget.*;
-import com.google.zxing.*;
-import com.google.zxing.common.HybridBinarizer;
-import com.google.zxing.qrcode.QRCodeReader;
+import com.google.zxing.ReaderException;
 import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.function.Consumer;
@@ -29,7 +27,8 @@ final class Scanner implements TextureView.SurfaceTextureListener {
     private CameraDevice device;
     private ImageReader reader;
     private Surface output;
-    private final QRCodeReader decoder=new QRCodeReader();
+    private final InviteReader decoder=new InviteReader();
+    private long nextReverse;
     Scanner(Activity app,boolean dark,Consumer<String> completion){
         this.app=app;
         this.completion=completion;
@@ -135,11 +134,12 @@ final class Scanner implements TextureView.SurfaceTextureListener {
             int w=image.getWidth(), h=image.getHeight(), stride=plane.getRowStride();
             byte[] bytes=new byte[w*h];
             for(int row=0;row<h;row++){buf.position(row*stride);buf.get(bytes,row*w,w);}
-            LuminanceSource y=new PlanarYUVLuminanceSource(bytes,w,h,0,0,w,h,false);
-            String code=decoder.decode(new BinaryBitmap(new HybridBinarizer(y))).getText();
+            long now=SystemClock.elapsedRealtime();
+            boolean retry=now>=nextReverse;
+            if(retry) nextReverse=now+120;
+            String code=decoder.decode(bytes,w,h,retry);
             if(Wire.validInvitation(code)) finish(code);
         } catch(ReaderException ignored){ }
         catch(RuntimeException ex){finish(null);}
-        finally {decoder.reset();}
     }
 }

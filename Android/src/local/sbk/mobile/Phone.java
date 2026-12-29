@@ -49,13 +49,17 @@ final class Phone implements Link.Events {
     String text="", original="", recovery="";
     Review review=Review.NONE;
     // 在内存中按稿保留。只有主动取出的那一稿进入编辑，下一句的成功回执不能清掉旧稿。
-    private static final class Draft {
-        final String text,raw;
+    static final int DRAFT_LIMIT=10;
+    static final class Draft {
+        private final String text,raw;
         final Review review;
+        final long savedAt=System.currentTimeMillis();
+        String label(){return review==Review.NONE ? (raw==null?"编辑稿":"润色预览") : review.title;}
         Draft(String text,String raw,Review review){ this.text=text; this.raw=raw; this.review=review; }
     }
     private final ArrayList<Draft> drafts=new ArrayList<>();
     int draftCount(){ return drafts.size(); }
+    Draft draftAt(int index){return drafts.get(index);}
     Review draftReview(int index){ return drafts.get(index).review; }
     String pending;
     private long sequence=-1;
@@ -260,7 +264,11 @@ final class Phone implements Link.Events {
     private void restore() {
         if(!(mode==Mode.SENDING && sending==Link.Source.CLIPBOARD) && !empty(text)){
             boolean preview=mode==Mode.PREVIEW || mode==Mode.SENDING && sending==Link.Source.REFINED;
-            drafts.add(0,new Draft(text,preview?original:null,review));
+            String raw=preview?original:null;
+            // 相同正文可能属于不同原稿或不同回执。只合并完全相同的暂存，保留核对提醒。
+            drafts.removeIf(old->old.review==review && old.text.equals(text) && java.util.Objects.equals(old.raw,raw));
+            drafts.add(0,new Draft(text,raw,review));
+            if(drafts.size()>DRAFT_LIMIT) drafts.remove(drafts.size()-1);
             recovery=text;
         }
         review=Review.NONE;
@@ -299,13 +307,18 @@ final class Phone implements Link.Events {
     }
     void recover(){ recover(0); }
     void recover(int index) {
-        if(mode!=Mode.IDLE || index<0 || index>=drafts.size()) return;
-        Draft draft=drafts.remove(index);
+        if(index>=0 && index<drafts.size()) recover(drafts.get(index));
+    }
+    boolean recover(Draft draft) {
+        // 用打开列表时的对象定位，期间即使顺序变化，也不能打开另一稿或覆盖正在编辑的内容。
+        if(closed || mode!=Mode.IDLE || !drafts.remove(draft)) return false;
         recovery=drafts.isEmpty()?"":drafts.get(0).text;
+        remoteDraft=false;
         review=draft.review;
         text=draft.text;
         original=draft.raw==null?text:draft.raw;
         change(draft.raw==null?Mode.EDITING:Mode.PREVIEW);
+        return true;
     }
     private void finishEditing(){
         if(editorTicket!=null && ready()) link.cancel(editorTicket);

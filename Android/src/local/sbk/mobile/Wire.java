@@ -156,11 +156,14 @@ final class Wire {
         static final class Unregistered extends IOException {
             private static final long serialVersionUID=1L;
         }
+        static final class WaitingExpired extends IOException {
+            private static final long serialVersionUID=1L;
+        }
         static void acceptJoin(int answer) throws IOException {
             if(answer=='-') throw new Unregistered();
             if(answer!='+') throw new IOException();
         }
-        void join(SSLSocket outer,String route) throws IOException,GeneralSecurityException {
+        void join(SSLSocket outer,String route,Runnable waiting) throws IOException,GeneralSecurityException {
             decode(route,32);
             outer.connect(new InetSocketAddress(host,port),5000);
             outer.startHandshake();
@@ -177,8 +180,11 @@ final class Wire {
             OutputStream output=outer.getOutputStream();
             output.write(("VR1 P "+route+"\n").getBytes(StandardCharsets.US_ASCII));
             output.flush();
-            outer.setSoTimeout(50000);
-            acceptJoin(outer.getInputStream().read());
+            // 已核验站点，尚未收到会合确认。这里只限等待另一端，不能截短用户核对数字的时间。
+            waiting.run();
+            outer.setSoTimeout(12000);
+            try { acceptJoin(outer.getInputStream().read()); }
+            catch(java.net.SocketTimeoutException timeout){throw new WaitingExpired();}
             outer.setSoTimeout(7000);
         }
     }

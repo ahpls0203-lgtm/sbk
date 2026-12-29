@@ -296,7 +296,8 @@ public class MainActivity extends Activity implements Phone.UI {
             String route=((Direct)link).route();
             boolean relay=Direct.RELAY.equals(route) || Direct.AUTO.equals(route);
             if(retries<3 || relay){
-                ui.postDelayed(reconnect,1200L<<retries);
+                long delay=1200L<<retries;
+                ui.postDelayed(reconnect,relay?Math.max(6000L,delay):delay);
                 retries=Math.min(retries+1,5);
             }
         }
@@ -488,7 +489,9 @@ public class MainActivity extends Activity implements Phone.UI {
         parent.addView(line);
     }
     private void showSheet(String title,LinearLayout column){
-        boolean main=pairing!=null;
+        showSheet(title,column,pairing!=null);
+    }
+    private void showSheet(String title,LinearLayout column,boolean main){
         ScrollView scroll=new ScrollView(this){
             @Override protected void onMeasure(int w,int h){
                 int available=home.settingsHeight()-dp(8);
@@ -694,7 +697,12 @@ public class MainActivity extends Activity implements Phone.UI {
                 row(pairing,action("扫描配对码",true,()->{sheet.dismiss();scan();}),action("手动输入",false,this::manual));
                 break;
             case CONNECTING:
-                row(pairing,action("取消连接",false,()->{enableResume(false);direct.disconnect();}));
+                TextView cancel=action("取消连接",false,()->{enableResume(false);direct.disconnect();});
+                if(direct.paired()) row(pairing,action("立即重试",true,()->{
+                    if(!foreground || !unlocked() || direct.status()!=Link.Status.CONNECTING) return;
+                    direct.disconnect();retries=0;enableResume(true);direct.connect(null);
+                }),cancel);
+                else row(pairing,cancel);
                 break;
             default:
                 boolean online=phone.status==Link.Status.READY;
@@ -703,7 +711,9 @@ public class MainActivity extends Activity implements Phone.UI {
                     note.setPadding(0,dp(12),0,0);
                     pairing.addView(note);
                 }
-                row(pairing,action(online?"断开连接":"重新连接",!online,()->{
+                if(sticky && !online && (Direct.RELAY.equals(direct.route()) || Direct.AUTO.equals(direct.route())))
+                    row(pairing,action("暂停自动重连",false,()->{enableResume(false);direct.disconnect();}));
+                row(pairing,action(online?"断开连接":Direct.ABSENT.equals(detail)?"立即重试":"重新连接",!online,()->{
                     enableResume(!online);
                     if(online) direct.disconnect(); else direct.connect(null);
                 }),action("解除配对",false,()->{
@@ -714,6 +724,45 @@ public class MainActivity extends Activity implements Phone.UI {
                     }));
                 }));
         }
+    }
+    private void draftRow(LinearLayout column,int index){
+        Phone.Draft draft=phone.draftAt(index);
+        String time=android.text.format.DateFormat.format("HH:mm:ss",draft.savedAt).toString();
+        String label=time+"   ·   "+draft.label();
+        TextView item=action(label,false,()->{
+            if(!foreground || !unlocked()) return;
+            sheet.dismiss();
+            if(!phone.recover(draft)) notice("草稿已变化，请重新查看");
+        });
+        item.setContentDescription(index==0?"恢复上次草稿":"恢复较早草稿 "+(index+1));
+        item.setStateDescription(label);
+        item.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
+        item.setPadding(dp(16),dp(5),dp(10),dp(5));
+        row(column,item);
+    }
+    private void moreDrafts(){
+        if(phone.mode!=Phone.Mode.IDLE || !foreground) return;
+        sheet.dismiss();
+        pairing=null;
+        LinearLayout list=new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        row(list,action("返回设置",false,()->{sheet.dismiss();settings();}));
+        list.addView(text("仅在手机内存中保留，点开后核对，不会自动发送。",13,true));
+        for(int i=0;i<phone.draftCount();i++) draftRow(list,i);
+        showSheet("手机草稿（"+phone.draftCount()+"/"+Phone.DRAFT_LIMIT+"）",list,true);
+        sheet.setOnCancelListener(d->home.post(this::settings));
+    }
+    private void recentDrafts(LinearLayout column){
+        if(phone.mode!=Phone.Mode.IDLE || phone.draftCount()==0) return;
+        int count=Math.min(phone.draftCount(),home.settingsHeight()>=dp(500)?2:1);
+        LinearLayout head=new LinearLayout(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setPadding(0,dp(12),0,0);
+        head.addView(text("手机草稿",16,false),new LinearLayout.LayoutParams(0,dp(48),1));
+        if(phone.draftCount()>count)
+            head.addView(action("更多",false,this::moreDrafts),new LinearLayout.LayoutParams(dp(82),dp(48)));
+        column.addView(head);
+        for(int i=0;i<count;i++) draftRow(column,i);
     }
     void settings() {
         if(!foreground || isFinishing() || (sheet!=null && sheet.isShowing())) return;
@@ -727,15 +776,7 @@ public class MainActivity extends Activity implements Phone.UI {
         pairing.setOrientation(LinearLayout.VERTICAL);
         column.addView(pairing);
         refreshPairing();
-        if(phone.mode==Phone.Mode.IDLE && !phone.recovery.isEmpty()){
-            for(int i=0;i<phone.draftCount();i++){
-                int index=i;
-                String hint=phone.draftReview(i).title;
-                String name=i==0?"恢复上次草稿":"恢复较早草稿 "+(i+1);
-                row(column,action(name,false,()->{sheet.dismiss();phone.recover(index);}));
-                if(!hint.isEmpty()) column.addView(text(hint,13,true));
-            }
-        }
+        recentDrafts(column);
         if(!lastNotice.isEmpty()) column.addView(text(lastNotice,13,true));
         if(phone.ready() && !link.voiceOnly())
             column.addView(text("Mac 允许本次触控后，滑动首页移动指针，长按语音键下半部可滑选退格、复制或粘贴。",13,true));

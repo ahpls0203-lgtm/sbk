@@ -389,6 +389,10 @@ public final class Bubble extends Service implements Phone.UI {
         String state=sleeping?"锁屏暂停 · 解锁后需重新点按":
                 appVisible?"竖键已隐藏 · 切到其他应用后可用":
                 phone.link instanceof Direct && Direct.UNREGISTERED.equals(((Direct)phone.link).detail())?Direct.UNREGISTERED:
+                phone.link instanceof Direct && Direct.WAITING.equals(((Direct)phone.link).detail())?Direct.WAITING:
+                phone.link instanceof Direct && Direct.NEGOTIATING.equals(((Direct)phone.link).detail())?Direct.NEGOTIATING:
+                phone.link instanceof Direct && Direct.ABSENT.equals(((Direct)phone.link).detail())?Direct.ABSENT:
+                phone.link instanceof Direct && Direct.SITE_ERROR.equals(((Direct)phone.link).detail())?Direct.SITE_ERROR:
                 !phone.ready()?"等待连接 · 就绪后请再次点按":
                 phone.receiving()?"正在收音 · 再点竖键发送原文":
                 phone.mode==Phone.Mode.RECORDING?"正在准备 · 点按取消":
