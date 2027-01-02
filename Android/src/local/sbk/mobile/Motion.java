@@ -2,7 +2,7 @@ package local.sbk.mobile;
 
 final class Motion {
     private float phase=.62f,speed,desired,input,level;
-    float energy;
+    float energy,fade,surge;
     private long voice=-10000,started=-10000,progress=-10000,last,sampled,audioAt=-10000;
     private int high;
     float center,echo,tip;
@@ -80,6 +80,9 @@ final class Motion {
         float t=Math.max(0,Math.min(1,(560-(now-progress))/280f));
         float text=t*t*(3-2*t);
         energy=reduced?0:Math.max(.78f*sound,text);
+        surge=reduced?0:text*desired;
+        fade=reduced?0:sound;
+        // 保留原有字速反馈，并为静音切回素晶设置明确的零点。
         if(energy==0){speed=0;return phase;}
         float goal=(.23f+.10f*level)*sound+desired*text;
         speed+=(goal-speed)*(1-(float)Math.exp(-dt/65f));

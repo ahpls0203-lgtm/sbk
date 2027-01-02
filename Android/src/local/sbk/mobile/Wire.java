@@ -111,12 +111,19 @@ final class Wire {
             } catch(GeneralSecurityException ex){ throw new CertificateException("Mac 身份不符",ex); }
         }
     }
-    // 只接受随本版发行的站点和固定叶证书；同网已认证对端只能下发相遇号。
+    // 内置站点和签名站点都固定叶证书。同网对端只能下发相遇号。
     static final class RelaySite {
         final String host, fingerprint;
         final int port;
         private final X509Certificate leaf;
+        final long expires;
+        private final Set<String> authorized;
         RelaySite(String endpoint,byte[] der) throws GeneralSecurityException,IOException {
+            this(endpoint,der,Long.MAX_VALUE,Collections.emptySet());
+        }
+        RelaySite(String endpoint,byte[] der,long expires,Set<String> authorized) throws GeneralSecurityException,IOException {
+            this.expires=expires;
+            this.authorized=Collections.unmodifiableSet(new HashSet<>(authorized));
             String line=endpoint.replaceFirst("\\r?\\n\\z","");
             if(!(validRoute(line) || line.matches("localhost:[1-9][0-9]{0,4}")) ||
                     !line.equals(line.toLowerCase(Locale.ROOT)) || der.length==0 || der.length>65536) throw new IOException();
@@ -129,9 +136,11 @@ final class Wire {
             if(!Arrays.equals(der,leaf.getEncoded())) throw new CertificateException();
             fingerprint=encode(MessageDigest.getInstance("SHA-256").digest(der));
         }
+        boolean valid(){ return expires>System.currentTimeMillis()/1000; }
+        boolean permits(String original){ return valid() && (fingerprint.equals(original) || authorized.contains(original)); }
         String offered(String header) {
             String[] f=header.split(" ",-1);
-            if(f.length==3 && f[0].equals("VR1") && fingerprint.equals(f[1])){
+            if(f.length==3 && f[0].equals("VR1") && permits(f[1])){
                 try { decode(f[2],32); return f[2]; } catch(IOException ignored){}
             }
             return "";
@@ -163,12 +172,13 @@ final class Wire {
             if(answer=='-') throw new Unregistered();
             if(answer!='+') throw new IOException();
         }
-        void join(SSLSocket outer,String route,Runnable waiting) throws IOException,GeneralSecurityException {
-            decode(route,32);
-            outer.connect(new InetSocketAddress(host,port),5000);
-            outer.startHandshake();
+        void checkCertificate() throws CertificateException {
+            if(!valid()) throw new CertificateException();
             leaf.checkValidity();
-            if(!leaf.equals(outer.getSession().getPeerCertificates()[0])) throw new CertificateException();
+            if(expires!=Long.MAX_VALUE || !authorized.isEmpty()){
+                List<String> usage=leaf.getExtendedKeyUsage();
+                if(usage==null || !usage.contains("1.3.6.1.5.5.7.3.1")) throw new CertificateException();
+            }
             // 自签叶作为锚时也显式核对 SAN，不接受 CN 猜测或其它域名。
             boolean matched=false;
             Collection<List<?>> names=leaf.getSubjectAlternativeNames();
@@ -177,6 +187,14 @@ final class Wire {
                 if(name.size()>=2 && Integer.valueOf(type).equals(name.get(0)) && host.equalsIgnoreCase(String.valueOf(name.get(1)))) matched=true;
             }
             if(!matched) throw new CertificateException();
+        }
+        void join(SSLSocket outer,String route,Runnable waiting) throws IOException,GeneralSecurityException {
+            decode(route,32);
+            if(!valid()) throw new CertificateException();
+            outer.connect(new InetSocketAddress(host,port),5000);
+            outer.startHandshake();
+            checkCertificate();
+            if(!leaf.equals(outer.getSession().getPeerCertificates()[0])) throw new CertificateException();
             OutputStream output=outer.getOutputStream();
             output.write(("VR1 P "+route+"\n").getBytes(StandardCharsets.US_ASCII));
             output.flush();

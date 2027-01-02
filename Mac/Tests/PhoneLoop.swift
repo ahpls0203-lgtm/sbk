@@ -59,9 +59,18 @@ enum PhoneLoop {
             else { end(3) }
             return outcome
         }
+        var snapshot:Draft?
+        relay.report = { _,draft in if let draft { snapshot = draft } }
         relay.bind(server)
         server.start()
         let handle: @MainActor @Sendable (String) -> Void = { line in
+            if line == "DEFER" || line == "STREAM" {
+                server.routeInfo = { nil }
+                server.deferredText = line == "DEFER"
+            }
+            if line == "MESSAGE" { server.routeInfo = { .message } }
+            if line == "BUSY" { emit(relay.siteBusy && !server.canChangeSite ? "BUSY" : "IDLE") }
+            if line == "DRAFT" { emit(snapshot?.text.contains("公园") == true ? "DRAFT" : "EMPTY") }
             if line == "MANUAL" { manual = true; emit("MANUAL") }
             if line == "FIELD" { manual = false; emit("FIELD") }
             if line == "COPY" { board.clearContents(); emit("COPY") }

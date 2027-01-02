@@ -8,12 +8,13 @@ import os
 from pathlib import Path
 import re
 import ssl
-from collections import Counter
+from collections import Counter, deque
 
 # 线路号为随机 32 字节的无填充 Base64URL，不能替代端侧的设备认证。
 HELLO = re.compile(rb"VR1 ([MP]) ([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])\n")
 MAX_CLIENTS, PER_HOST = 80, 12
 GREETING, MEET, IDLE = 8, 50, 110
+MAX_ROOMS, BURST, HOST_BURST, WINDOW = MAX_CLIENTS // 2, 160, 24, 10
 
 def read_permits(raw):
     # 指纹由配对后的 Mac 导出。只收固定长度的摘要，不接受线路原串或任意通配符。
@@ -66,13 +67,29 @@ class Relay:
         self.rooms = {}
         self.counts = Counter()
 
+        self.handshakes = deque()
+
+    def admit(self, host, now):
+        # 仅在事件循环内记短窗口，拒绝的地址不建表。
+        while self.handshakes and now - self.handshakes[0][0] >= WINDOW:
+            self.handshakes.popleft()
+        if len(self.handshakes) >= BURST or sum(h == host for _, h in self.handshakes) >= HOST_BURST:
+            return False
+        self.handshakes.append((now, host))
+        return True
+
     async def accept(self, reader, writer):
-        host = writer.get_extra_info('peername')[0]
-        if not writer.get_extra_info('ssl_object') or self.counts[host] >= PER_HOST or sum(self.counts.values()) >= MAX_CLIENTS:
-            writer.close()
-            return
-        self.counts[host] += 1
+        registered = None
         try:
+            peer = writer.get_extra_info('peername')
+            if not peer or not peer[0] or not writer.get_extra_info('ssl_object'):
+                return
+            host = peer[0]
+            if (self.counts[host] >= PER_HOST or sum(self.counts.values()) >= MAX_CLIENTS
+                    or not self.admit(host, asyncio.get_running_loop().time())):
+                return
+            self.counts[host] += 1
+            registered = host
             header = await asyncio.wait_for(reader.readexactly(50), GREETING)
             match = HELLO.fullmatch(header)
             if not match:
@@ -90,6 +107,8 @@ class Relay:
                 room.arrival.set_result((reader,writer))
                 await room.ended.wait()
                 return
+            if len(self.rooms) >= MAX_ROOMS:
+                return
             room = self.rooms[route] = Room(role)
             try:
                 await room.join(reader,writer,self.wait)
@@ -99,14 +118,18 @@ class Relay:
         except (asyncio.IncompleteReadError, asyncio.TimeoutError, OSError):
             pass
         finally:
-            self.counts[host] -= 1
-            if not self.counts[host]:
-                del self.counts[host]
+            if registered is not None:
+                self.counts[registered] -= 1
+                if not self.counts[registered]:
+                    del self.counts[registered]
             writer.close()
             try:
                 await asyncio.wait_for(writer.wait_closed(),3)
             except (asyncio.TimeoutError, OSError):
-                pass
+                writer.transport.abort()
+            except asyncio.CancelledError:
+                writer.transport.abort()
+                raise
 
     async def listen(self, host, port, certificate, key):
         if not self.permits and not ipaddress.ip_address(host).is_loopback:

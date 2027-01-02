@@ -23,13 +23,16 @@ final class Direct implements Link {
     static final String NEGOTIATING="已会合，正在核对 Mac 身份";
     static final String ABSENT="暂未等到 Mac，请在 Mac 开启跨网连接";
     static final String SITE_ERROR="跨网站点连接失败，请检查网络或稍后重试";
-    private final Wire.RelaySite site;
+    private Wire.RelaySite site;
+    private final Object relayLane=new Object();
     private String routeId="";
     private final Identity identity;
     private final Executor ui;
     private volatile Session active;
     private Events events;
     private volatile Status state;
+    public boolean onlyFinal(){Session owner=active;return owner!=null && (owner.onlyFinal || owner.deferredText);}
+    public boolean deferredText(){Session owner=active;return owner!=null && owner.deferredText;}
     private Engine engine=Engine.UNKNOWN;
     private String detail="", route="";
     private boolean closed,connectionError;
@@ -38,15 +41,34 @@ final class Direct implements Link {
     Direct(Identity identity,Executor ui,Wire.RelaySite site) {
         this.site=site;
         this.identity=identity;
-        if(relayOnly()){
-            route=RELAY;
-            try {
-                Wire.Peer saved=new Wire.Peer(identity.saved(),false);
-                if(site!=null && site.fingerprint.equals(saved.sitePin)) routeId=saved.relayRoute;
-            } catch(IOException ignored){ /* 无效的跨网记录只能解除，不能转为同网。 */ }
-        } else if(site!=null && !identity.saved().isEmpty()) routeId=site.offered(identity.relay());
+        if(relayOnly()) route=RELAY;
+        routeId=routeFor(site);
         this.ui=ui;
         state=identity.saved().isEmpty()?Status.UNPAIRED:Status.OFFLINE;
+    }
+    private String routeFor(Wire.RelaySite candidate){
+        if(candidate==null || !paired()) return "";
+        if(relayOnly()){
+            try {
+                Wire.Peer saved=new Wire.Peer(identity.saved(),false);
+                if(candidate.permits(saved.sitePin)) return saved.relayRoute;
+            } catch(IOException ignored){ /* 无效的跨网记录只能解除，不能转为同网。 */ }
+            return "";
+        }
+        return candidate.offered(identity.relay());
+    }
+    interface Commit { void save() throws IOException; }
+    // 主线程在最终落盘前再查一次授权和空闲状态。只拆旧会合连接，不触碰本地直连和设备身份。
+    boolean pairingInProgress(){ return active!=null && active.pairing; }
+    boolean switchSite(Wire.RelaySite next,boolean idle,Commit commit) throws IOException {
+        if(closed || !idle || next==null || !next.valid() || pairingInProgress()) return false;
+        String id=routeFor(next);
+        if(paired() && (relayOnly() || !identity.relay().isEmpty()) && id.isEmpty()) return false;
+        commit.save();
+        site=next;
+        routeId=id;
+        if(active!=null && RELAY.equals(active.remote)) disconnect();
+        return true;
     }
     public void attach(Events listener){ events=listener; events.status(state); }
     public Status status(){ return state; }
@@ -59,8 +81,13 @@ final class Direct implements Link {
         Session current=active;
         return current!=null && current.peer.relayOnly() ? RELAY:route;
     }
-    boolean canRelay(){ return paired() && !routeId.isEmpty() && site!=null; }
-    boolean hasSite(){ return site!=null; }
+    boolean canRelay(){ return paired() && !routeId.isEmpty() && hasSite(); }
+    boolean hasSite(){ return site!=null && site.valid(); }
+    boolean canRetry(){ return !RELAY.equals(route) || canRelay(); }
+    public boolean padAllowed(){
+        Session connection=active;
+        return !voiceOnly() || (connection!=null && !connection.ended && connection.padGrant!=null);
+    }
     public boolean voiceOnly(){
         Session connection=active;
         if(connection!=null && connection.peer.relayOnly()) return true;
@@ -97,12 +124,14 @@ final class Direct implements Link {
         try { peer=new Wire.Peer(pair?invitation:identity.saved(),pair); }
         catch(IOException bad){ change(state,pair?"配对码无效，请重新扫描":"地址无效，请解除后重新配对"); return; }
         if(peer.relayOnly()){
-            if(site==null || !site.fingerprint.equals(peer.sitePin)){
-                change(state,site==null?"本版未配置跨网服务":"配对码与本版预置站点不匹配");
+            if(!hasSite() || !(pair?site.fingerprint.equals(peer.sitePin):site.permits(peer.sitePin))){
+                change(state,!hasSite()?"请导入有效的跨网站点清单":
+                        pair?"配对码与当前站点不匹配，请核对两端站点":"配对来源未获当前站点授权");
                 return;
             }
             connect(peer,RELAY);
-        } else connect(peer,pair || AUTO.equals(route)?"":route);
+        } else if(!pair && !canRetry()) change(state,"请导入有效的跨网站点清单");
+        else connect(peer,pair || AUTO.equals(route)?"":route);
     }
     private void connect(Wire.Peer peer,String destination){
         Session fresh=new Session(peer,destination);
@@ -127,8 +156,8 @@ final class Direct implements Link {
         route="";
         routeId="";
         identity.relay("");
-        identity.forget();
-        change(Status.UNPAIRED,"已解除本机配对");
+        try { identity.forget(); }
+        finally { if(identity.saved().isEmpty()) change(Status.UNPAIRED,"已解除本机配对"); }
     }
     public void close(){ closed=true; disconnect(); events=null; }
 
@@ -137,15 +166,74 @@ final class Direct implements Link {
         private final Wire.Peer peer;
         private volatile SSLSocket socket;
         private volatile boolean ended;
-        private volatile boolean intentEnabled,editorAware;
+        private volatile boolean intentEnabled,editorAware,deferredText,onlyFinal,pairing;
         private volatile Thread pump;
+        private volatile String padGrant;
+        private java.util.Timer motionTimer;
+        private java.util.TimerTask batch;
+        private Action motion;
+        private float moveX,moveY;
+        private long started;
+        private synchronized void clearMotion(){
+            if(motionTimer!=null) motionTimer.cancel();
+            motionTimer=null; batch=null; motion=null;
+            moveX=moveY=0;
+        }
+        private synchronized boolean padFrame(Action action,float x,float y){
+            if(ended || active!=this || padGrant==null || state!=Status.READY) return false;
+            if(frames.offer(Wire.packet("pad "+action+" "+x+" "+y+" "+padGrant,null))) return true;
+            stop();
+            return false;
+        }
+        private synchronized boolean flushMotion(){
+            if(batch!=null) batch.cancel();
+            batch=null;
+            Action action=motion;
+            float x=moveX,y=moveY;
+            motion=null;moveX=moveY=0;
+            if(action==null || System.nanoTime()-started>TimeUnit.MILLISECONDS.toNanos(180)) return true;
+            if(Math.abs(x)+Math.abs(y)<.22f) return true;
+            return padFrame(action,x,y);
+        }
+        // 仅合并相邻同类增量。按下、抬起和快捷键是顺序边界，绝不跨会话补发。
+        synchronized boolean remotePointer(Action action,float x,float y){
+            if(ended || active!=this || padGrant==null) return false;
+            if(action==Action.RELEASE_ALL) clearMotion();
+            if(motion!=action && !flushMotion()) return false;
+            if(action!=Action.MOVE && action!=Action.SCROLL) return padFrame(action,x,y);
+            if(Math.abs(moveX+x)>4096 || Math.abs(moveY+y)>4096){
+                if(!flushMotion()) return false;
+            }
+            moveX+=x;moveY+=y;
+            if(motion==null){
+                motion=action;started=System.nanoTime();
+                if(motionTimer==null) motionTimer=new java.util.Timer("voicepen-motion",true);
+                batch=new java.util.TimerTask(){
+                    @Override public void run(){
+                        synchronized(Session.this){ if(batch==this) flushMotion(); }
+                    }
+                };
+                motionTimer.schedule(batch,22);
+            }
+            return true;
+        }
         private volatile long lastRead;
         private final String remote;
         private final boolean tryLocal;
         private final String rendezvous;
+        private final Wire.RelaySite endpoint;
         private java.util.Timer limit;
+        private java.util.Timer expiry;
         // DNS、建链和握手合计有界。首次扫码仍使用邀请本身的期限。
         void limitReconnect(){
+            if(endpoint!=null && endpoint.expires!=Long.MAX_VALUE){
+                expiry=new java.util.Timer("voicepen-expiry",true);
+                expiry.schedule(new java.util.TimerTask(){
+                    @Override public void run(){
+                        if(!endpoint.valid()) notifyCurrent(()->disconnect("签名清单已过期，跨网已停止"));
+                    }
+                },1000,1000);
+            }
             if(!RELAY.equals(remote) || !peer.token.isEmpty()) return;
             limit=new java.util.Timer("voicepen-connect",true);
             limit.schedule(new java.util.TimerTask(){
@@ -157,7 +245,8 @@ final class Direct implements Link {
             },27000L);
         }
         Session(Wire.Peer peer,String remote){
-            this.peer=peer;this.remote=remote;rendezvous=peer.relayOnly()?peer.relayRoute:routeId;
+            this.peer=peer;this.pairing=!peer.token.isEmpty();this.remote=remote;rendezvous=peer.relayOnly()?peer.relayRoute:routeId;
+            endpoint=RELAY.equals(remote)?site:null;
             tryLocal=remote.isEmpty() && AUTO.equals(route) && peer.token.isEmpty();
         }
         private InetSocketAddress destination(){
@@ -168,6 +257,9 @@ final class Direct implements Link {
         void stop(){
             if(ended) return;
             ended=true;
+            padGrant=null;
+            clearMotion();
+            if(expiry!=null) expiry.cancel();
             if(limit!=null) limit.cancel();
             frames.clear();
             Thread writer=pump;
@@ -180,7 +272,12 @@ final class Direct implements Link {
             ui.execute(()->{ if(active==this && !ended && !closed) callback.run(); });
         }
         @Override public void run() {
-            boolean pairing=!peer.token.isEmpty();
+            // 旧站的 TLS 套接字完全退出后才允许新站拨号，等待不会阻塞界面。
+            if(endpoint==null) runConnection();
+            else synchronized(relayLane){ runConnection(); }
+        }
+        private void runConnection() {
+
             String failure=pairing?"配对未完成，请检查连接或刷新配对码":"无法连接，请检查同网、Mac 开关与配对";
             try {
                 KeyPair key;
@@ -191,11 +288,11 @@ final class Direct implements Link {
                 if(ended) return;
                 boolean relay=RELAY.equals(remote);
                 if(relay) failure=SITE_ERROR;
-                try(SSLSocket outer=relay?site.open():null){
+                try(SSLSocket outer=relay?endpoint.open():null){
                     if(relay){
                         socket=outer;
                         if(ended) return;
-                        site.join(outer,rendezvous,()->notifyCurrent(()->change(Status.CONNECTING,WAITING)));
+                        endpoint.join(outer,rendezvous,()->notifyCurrent(()->change(Status.CONNECTING,WAITING)));
                         if(ended) return;
                         failure="已会合，未能完成 Mac 握手，请重试";
                         notifyCurrent(()->change(Status.CONNECTING,NEGOTIATING));
@@ -217,7 +314,7 @@ final class Direct implements Link {
                         failure=pairing?"邀请已过期或不可用，请在 Mac 刷新配对码":"Mac 未接受连接，请检查配对和连接开关";
                         Wire hello=new Wire(in);
                         if(!hello.matches("challenge",2)) throw new IOException();
-                        editorAware=remote.isEmpty() && java.util.Arrays.equals(hello.body,"EDITOR".getBytes(StandardCharsets.US_ASCII));
+                        editorAware=java.util.Arrays.equals(hello.body,"EDITOR".getBytes(StandardCharsets.US_ASCII));
                         out.write(Wire.proof(peer,key,Wire.decode(hello.fields[1],32)));
                         Wire reply=new Wire(in);
                         if(pairing){
@@ -238,10 +335,12 @@ final class Direct implements Link {
                             if(!intentEnabled || ended) throw new IOException();
                             // 首次跨网批准后用已有心跳完成存活确认。没有确认就不落配对信息。
                             out.write(Wire.packet("ping",null));
+                            if(outer!=null) outer.setSoTimeout(10000);
                             channel.setSoTimeout(10000);
                             Wire ack=new Wire(in);
                             if(!ack.matches("pong",1) || ack.body.length!=0 || ended) throw new IOException();
                         }
+                        if(relay && header.equals("VR1 PAD")) out.write(Wire.packet("pad-ready",null));
                         if(outer!=null) outer.setSoTimeout(7000);
                         channel.setSoTimeout(7000);
                         if(limit!=null) limit.cancel();
@@ -251,6 +350,7 @@ final class Direct implements Link {
                         notifyCurrent(()->{
                             if(pairing){
                                 identity.remember(peer.saved());
+                                pairing=false;
                                 if(peer.relayOnly()){ route=RELAY; routeId=peer.relayRoute; }
                             }
                             if(remote.isEmpty() && site!=null){
@@ -294,7 +394,7 @@ final class Direct implements Link {
                 long next=System.nanoTime();
                 while(!ended){
                     byte[] data=frames.poll(1250,TimeUnit.MILLISECONDS);
-                    if(ended) break;
+                    if(ended || (endpoint!=null && !endpoint.valid())) break;
                     if(data!=null) out.write(data);
                     long now=System.nanoTime();
                     if(now-lastRead>TimeUnit.SECONDS.toNanos(7)) break;
@@ -305,7 +405,22 @@ final class Direct implements Link {
         }
         private void receive(Wire frame) throws IOException {
             String[] f=frame.fields;
-            if(frame.matches("pong",1)) return;
+            if(frame.matches("pong",1)){
+                boolean before=onlyFinal, delayed=deferredText;
+                deferredText=java.util.Arrays.equals(frame.body,"FINAL".getBytes(StandardCharsets.US_ASCII));
+                onlyFinal=deferredText || java.util.Arrays.equals(frame.body,"MESSAGE".getBytes(StandardCharsets.US_ASCII));
+                if(before!=onlyFinal || delayed!=deferredText) notifyCurrent(()->events.routeChanged());
+                return;
+            }
+            if(frame.matches("pad-grant",2) && RELAY.equals(remote) && frame.body.length==0){
+                if(!f[1].equals("off") && !f[1].matches("[A-Fa-f0-9-]{36}")) throw new IOException();
+                synchronized(this){
+                    clearMotion();
+                    padGrant=f[1].equals("off")?null:f[1];
+                }
+                notifyCurrent(()->{ if(events!=null) events.routeChanged(); });
+                return;
+            }
             if(frame.matches("denied",1)){
                 notifyCurrent(()->events.padDenied());
                 return;
@@ -336,6 +451,7 @@ final class Direct implements Link {
     private boolean offer(String line,byte[] body) {
         Session connection=active;
         if(connection==null || connection.ended || state!=Status.READY) return false;
+        if(connection.endpoint!=null && !connection.endpoint.valid()) return false;
         if(body!=null && body.length>Wire.MAX-512) return false;
         if(connection.frames.offer(Wire.packet(line,body))) return true;
         connection.stop();
@@ -362,7 +478,7 @@ final class Direct implements Link {
     }
     public boolean beginEditing(String id){
         Session owner=active;
-        return !voiceOnly() && owner!=null && owner.editorAware && offer("edit "+id,null);
+        return owner!=null && owner.editorAware && offer("edit "+id,null);
     }
     public synchronized void cancel(String id) {
         if(id.equals(streaming)) streaming=null;
@@ -385,6 +501,9 @@ final class Direct implements Link {
     }
     public boolean commitImage(String id){ return !voiceOnly() && offer("image-commit "+id,null); }
     public boolean pointer(Action action,float dx,float dy){
-        return !voiceOnly() && Float.isFinite(dx) && Float.isFinite(dy) && offer("pad "+action+" "+dx+" "+dy,null);
+        Session connection=active;
+        if(connection==null || !Float.isFinite(dx) || !Float.isFinite(dy) || Math.abs(dx)>4096 || Math.abs(dy)>4096) return false;
+        if(voiceOnly()) return connection.remotePointer(action,dx,dy);
+        return offer("pad "+action+" "+dx+" "+dy,null);
     }
 }

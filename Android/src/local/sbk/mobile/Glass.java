@@ -4,7 +4,9 @@ import android.graphics.*;
 
 final class Glass {
     // 悬浮玻璃用独立长短轴，绘制和离屏读回取同一套尺寸（dp）。
-    static final float SIDE_RADIUS=10.5f, SIDE_HALF_HEIGHT=38;
+    // 竖键只沿长轴舒展，窗口、收起后的手势排除区和 10.5dp 圆肩均不变。
+    static final float SIDE_RADIUS=10.5f, SIDE_HALF_HEIGHT=89f*.5f;
+    static final float SIDE_EXTENT=27f*SIDE_HALF_HEIGHT/SIDE_RADIUS;
     private static final float SIDE_ASPECT=SIDE_HALF_HEIGHT/SIDE_RADIUS;
     private static float cap(float v,boolean vertical){
         return Math.max(0,vertical?1-(1-Math.abs(v))*SIDE_ASPECT:2*Math.abs(v)-1);
@@ -14,12 +16,41 @@ final class Glass {
     private static final Shader.TileMode CLAMP=Shader.TileMode.CLAMP;
     private final float density;
     private Bitmap backing;
+    private RenderNode mistLayer;
     private int width,height;
+    Optics optics;
+    Motion speaking;
+    private final Path outerEdge=new Path();
+    private final float[] radii=new float[8];
+    // 旧系统只画两道柔边，不分配全屏位图。竖键沿实际弯曲路径裁切。
+    void edgeFallback(Canvas c,float[] corners,int w,int h) {
+        outerEdge.rewind();
+        for(int i=0;i<8;i++) radii[i]=corners[i/2];
+        outerEdge.addRoundRect(0,0,w,h,radii,Path.Direction.CW);
+        softMetal(c,outerEdge,w*.5f,h*.5f,d(1),0);
+    }
+    private SweepGradient alloy;
+    private boolean darkAlloy;
+    private void softMetal(Canvas c,Path edge,float x,float y,float scale,float rotation){
+        if(alloy==null || darkAlloy!=dark){
+            int[] s=dark?new int[]{0xff1f0d4d,0xff4d21a3,0xffb57af2,0xffb58ffa,0xfff2e8ff}
+                        :new int[]{0xff2b1261,0xff5424a8,0xffa86ee8,0xffab85f0,0xfff5ebff};
+            alloy=new SweepGradient(0,0,new int[]{s[4],s[3],s[2],s[1],s[0],s[1],s[2],s[3],s[2],s[1],s[0],s[1],s[2],s[3],s[4]},null);
+            darkAlloy=dark;
+        }
+        transform.setRotate(360*speaking.phase()+rotation);
+        transform.postTranslate(x,y);
+        alloy.setLocalMatrix(transform);
+        c.save();c.clipPath(edge);
+        line(alloy,8*scale);paint.setAlpha(byteValue(72*speaking.fade));c.drawPath(edge,paint);
+        line(alloy,3*scale);paint.setAlpha(byteValue((155+18*speaking.center)*speaking.fade));c.drawPath(edge,paint);
+        c.restore();
+    }
     private boolean night,blurred;
     boolean dark;
     Glass(float density) { this.density = density; }
     float d(float units) { return units * density; }
-    int ink() { return dark ? 0xffeaf4ff : 0xff102e53; }
+    int ink() { return dark ? 0xfff2f3f5 : 0xff24282e; }
     int subtle() { return dark ? 0xffacc5e3 : 0xff466283; }
     int primary() { return dark ? 0xff87d8ff : 0xff1063ba; }
     int onPrimary() { return dark ? 0xff05213d : Color.WHITE; }
@@ -44,191 +75,82 @@ final class Glass {
         stroke(Color.WHITE,width);
         paint.setShader(gradient);
     }
-    // 仅这一张自绘底色能进入折射采样。原生模糊在窗口后方，由系统负责合成。
+    // 底色只在尺寸或主题变化时重绘。系统壁纸由窗口管理器在其后合成。
     void mist(Canvas c,float w,float h,boolean blur) {
         if(w<1 || h<1) return;
-        if(backing==null || width!=w || height!=h || night!=dark || blurred!=blur){
+        boolean changed=width!=w || height!=h || night!=dark || blurred!=blur;
+        if(changed){
+            backing=null;
+            mistLayer=null;
             width=(int)w;
             height=(int)h;
             night=dark;
             blurred=blur;
+        }
+        if(c.isHardwareAccelerated()){
+            if(mistLayer==null){
+                mistLayer=new RenderNode("雾霜底色");
+                mistLayer.setPosition(0,0,width,height);
+            }
+            if(!mistLayer.hasDisplayList()){
+                RecordingCanvas layer=mistLayer.beginRecording();
+                try{scene(layer,w,h,blur);}
+                finally{mistLayer.endRecording();}
+            }
+            c.drawRenderNode(mistLayer);
+            return;
+        }
+        if(backing==null){
             float scale=Math.min(1,(float)Math.sqrt(2800000f/(w*h)));
             int cols=Math.max(1,Math.round(w*scale)),rows=Math.max(1,Math.round(h*scale));
-            if(backing==null || backing.getWidth()!=cols || backing.getHeight()!=rows)
-                backing=Bitmap.createBitmap(cols,rows,Bitmap.Config.ARGB_8888);
-            else backing.eraseColor(Color.TRANSPARENT);
+            backing=Bitmap.createBitmap(cols,rows,Bitmap.Config.ARGB_8888);
             Canvas layer=new Canvas(backing);
             layer.scale(cols/w,rows/h);
             scene(layer,w,h,blur);
-            lens=null;
         }
         fill(Color.WHITE);
         rect.set(0,0,w,h);
         c.drawBitmap(backing,null,rect,paint);
     }
     private void scene(Canvas c,float w,float h,boolean blur) {
-        int opacity=blur?(dark?213:199):255;
-        int[] bed=dark?new int[]{0xff0e223d,0xff071324,0xff040b17}:
-                new int[]{0xfff4f8ff,0xffeaf1fc,0xffd7e3f9};
+        // 单一低对比冷灰明度渐变，透光时由系统在后方合成窗口模糊。
+        int opacity=blur?174:255;
+        int[] bed=dark?new int[]{0xff23262a,0xff121417,0xff050608}:
+                new int[]{0xfffafbfc,0xffeff1f4,0xffe0e4e9};
         for(int i=0;i<bed.length;i++) bed[i]=alpha(bed[i],opacity);
-        shade(new LinearGradient(0,0,w,h,bed,new float[]{0,.48f,1},CLAMP));
+        shade(new LinearGradient(0,0,w*.48f,h,bed,new float[]{0,.49f,1},CLAMP));
+        c.drawRect(0,0,w,h,paint);
+        // 一块固定的 1.8% 灰阶噪声随底图缓存，避免闪烁和整屏逐像素循环。
+        int[] grain=new int[128*128];
+        java.util.Random random=new java.util.Random(117);
+        for(int i=0;i<grain.length;i++) grain[i]=alpha(random.nextBoolean()?Color.WHITE:Color.BLACK,random.nextInt(6));
+        Bitmap tile=Bitmap.createBitmap(grain,128,128,Bitmap.Config.ARGB_8888);
+        shade(new BitmapShader(tile,Shader.TileMode.REPEAT,Shader.TileMode.REPEAT));
         c.drawRect(0,0,w,h,paint);
     }
 
-    private BitmapShader lens;
-    private float lx,ly,lr;
-    private static int mix(int a,int b,int weight){
+    static int mix(int a,int b,int weight){
         int rb=0x00ff00ff,other=256-weight;
         return ((((a&rb)*other+(b&rb)*weight)>>>8)&rb) |
                 (((((a>>>8)&rb)*other+((b>>>8)&rb)*weight))&0xff00ff00);
     }
-    // 取胶囊下方的小块底图。沿中轴线段的法线偏移，中心轻微放大，侧缘快速回折。
-    // 变形在几何或底色变化时生成一次，按压与实时声波只重绘前景。
-    private BitmapShader refract(Bitmap source,float x,float y,float r) {
-        float sx=source.getWidth()/(float)width,sy=source.getHeight()/(float)height;
-        int left=Math.max(0,(int)((x-2*r)*sx)-1),top=Math.max(0,(int)((y-r)*sy)-1);
-        int w=Math.min(source.getWidth(),(int)Math.ceil((x+2*r)*sx)+1)-left;
-        int h=Math.min(source.getHeight(),(int)Math.ceil((y+r)*sy)+1)-top;
-        int rows=Math.min(256,Math.max(2,Math.round(2*r))),cols=rows*2;
-        int[] src=new int[w*h],out=new int[rows*cols];
-        source.getPixels(src,0,w,left,top,w,h);
-        for(int j=0;j<rows;j++){
-            float v=(2*j+1)/(float)rows-1;
-            for(int i=0;i<cols;i++){
-                float u=(2*i+1)/(float)rows-2;
-                float dx=u-Math.max(-1,Math.min(1,u));
-                float q=Math.min(1,dx*dx+v*v);
-                float bend=.69f*q*q*q*q;
-                float fx=(x+r*(.97f*u-dx*bend))*sx-left-.5f;
-                float fy=(y+r*v*(.97f-bend))*sy-top-.5f;
-                fx=Math.max(0,Math.min(w-1,fx));
-                fy=Math.max(0,Math.min(h-1,fy));
-                int ix=(int)fx,iy=(int)fy,a=iy*w+ix,b=a+(ix+1<w?1:0),row=iy+1<h?w:0;
-                int wx=(int)((fx-ix)*256),wy=(int)((fy-iy)*256);
-                out[j*cols+i]=mix(mix(src[a],src[b],wx),mix(src[a+row],src[b+row],wx),wy);
-            }
-        }
-        BitmapShader shader=new BitmapShader(Bitmap.createBitmap(out,cols,rows,Bitmap.Config.ARGB_8888),CLAMP,CLAMP);
-        Matrix transform=new Matrix();
-        transform.setScale(108f/cols,54f/rows);
-        transform.postTranslate(-54,-27);
-        shader.setLocalMatrix(transform);
-        return shader;
-    }
-    private final Paint shadow=new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path shape=new Path();
     private static final int SEGMENTS=72;
     private final float[] mesh=new float[(SEGMENTS+1)*4];
     private final Matrix transform=new Matrix();
-    private Bitmap skin;
-    private boolean skinNight,skinSide;
+    Optics.Rail rail;
+    private boolean railFailed;
     private final Shader pearl=new LinearGradient(-20,0,20,0,
             new int[]{0x00fffbeb,0x43ffefdd,0xdcfffffc,0x4dfff9ee,0x00fffdf3},
             new float[]{0,.3f,.5f,.7f,1},CLAMP);
-    private final Shader flow=new SweepGradient(0,0,
-            new int[]{0xffaceeff,0xffeeccff,0xffffe1c3,0xffaffff0,0xffa6ceff,0xffaceeff},null);
-    // 把着色器极角换成胶囊弧长，与 Mac 一样从左上切点顺时针分配七段颜色。
-    private static final float[] perimeter=new float[160];
-    static {
-        double pi=Math.PI;
-        for(int i=0;i<perimeter.length;i++){
-            double angle=2*pi*i/perimeter.length,dx=Math.cos(angle),dy=Math.sin(angle);
-            double s;
-            if(Math.abs(dx)<=Math.abs(dy)){
-                double x=dx/Math.abs(dy);
-                s=dy<0?1+x:3+pi-x;
-            } else if(dx>0) s=2+pi/2+2*(angle>pi?angle-2*pi:angle);
-            else s=4+1.5*pi+2*(angle-pi);
-            perimeter[i]=(float)(s/(4+2*pi));
-        }
-    }
-    private final int[] rimColors=new int[perimeter.length+1];
-    private static int channel(float hue,float saturation,float value){
-        float pigment=Math.min(1,Math.max(0,Math.abs(hue%6-3)-1));
-        return byteValue(255*value*(1-(1-pigment)*saturation));
-    }
-    private void spectrum(Canvas c,Motion motion,boolean vertical){
-        float phase=motion.phase(),energy=motion.energy;
-        for(int i=0;i<perimeter.length;i++){
-            float u=perimeter[i],behind=phase-u;
-            behind-=Math.round(behind);
-            float tail=Math.max(0,1-Math.abs(behind)/(behind<0?.055f:.36f));
-            float head=ease((.038f-Math.abs(behind))/.029f)*energy;
-            float band=(u+1.63f-phase)%1*7;
-            int segment=(int)band;
-            float hue=(segment+ease((band-segment-.24f)/.52f))*6/7;
-            float saturation=Math.min(1,energy*1.3f)*(dark?.75f:.94f)*(1-head);
-            float value=dark?1:.84f+head*.16f;
-            float fade=1.25f*(.23f+.39f*energy+.13f*tail*tail+(vertical?.04f:0));
-            rimColors[i]=Color.argb(byteValue(255*fade),channel(hue,saturation,value),
-                    channel(hue+4,saturation,value),channel(hue+2,saturation,value));
-        }
-        rimColors[perimeter.length]=rimColors[0];
-        Shader edge=new SweepGradient(0,0,rimColors,null);
-        if(vertical){
-            transform.setScale(SIDE_ASPECT*.5f,1);
-            edge.setLocalMatrix(transform);
-        }
-        // 微光与亮芯走同一条实时轮廓。亮芯最后合成，避开玻璃白高光的冲淡。
-        line(edge,vertical?5.1f:3.2f);
-        paint.setAlpha(vertical?56:37);
-        c.drawPath(shape,paint);
-        line(edge,vertical?2.05f:.92f);
-        if(!vertical) paint.setAlpha(238);
-        c.drawPath(shape,paint);
-    }
-    private final Shader spot=new RadialGradient(0,0,1,0xeaffffff,0x00faffff,CLAMP);
+    private final Shader silk=new LinearGradient(-96,-26,96,26,
+            new int[]{0xffffffff,0x76ffffff,0x13464b52,0x65ffffff,0xf7ffffff},null,CLAMP);
+    private final Shader spot=new RadialGradient(0,0,1,0xeaffffff,0x00ffffff,CLAMP);
     private final Shader contact=new RadialGradient(0,0,39,
-            new int[]{0xf5ffffff,0x6adbfbff,0x00dbfbff},null,CLAMP);
+            new int[]{0xf5ffffff,0x6af6f8fa,0x00f6f8fa},null,CLAMP);
     private static float soft(float x){ return (float)Math.exp(-x*x); }
     private static float ease(float x){ x=Math.max(0,Math.min(1,x));return x*x*(3-2*x); }
     private static int byteValue(float x){ return Math.max(0,Math.min(255,Math.round(x))); }
-    // 缓存透镜的光学表皮，中心透明。仅这一小块材质随轮廓拉伸，不取其他窗口像素。
-    private Bitmap surface(boolean vertical){
-        int n=144;
-        int[] colors=new int[n*n*2];
-        for(int j=0;j<n*2;j++){
-            float v=(j+.5f)/n-1, cap=cap(v,vertical);
-            for(int i=0;i<n;i++){
-                float u=(2*i+1f)/n-1, rr=(float)Math.sqrt(u*u+cap*cap);
-                if(rr>1) continue;
-                float d=(1-rr)*13,nz=(float)Math.sqrt(1-rr*rr);
-                float sky=soft((u+.37f-.23f*v)/.72f)*soft((v+.67f)/.42f);
-                float foot=soft((v-.891f+.1f*u*u)/.064f)*soft((u-.24f)/.62f);
-                float fold=.65f*soft((rr-.71f)/.19f)*(.41f+.54f*(float)Math.sin(v*3.6f+u*2+1));
-                float shade=soft((rr-.84f)/.14f)*(.48f+.26f*soft((v+.51f)*2.7f));
-                float prism=.34f*soft((d-1.86f)/1.08f)+.63f*fold;
-                float body=.34f+.46f*(.55f-.23f*u-.18f*v)+.215f*nz-.19f*shade;
-                float spec=.66f*soft((rr-.961f)/.035f)+.48f*soft((d-.29f)/.23f);
-                float shine=Math.min(1,spec+.83f*foot+.25f*sky+
-                        .46f*soft((u+.62f+.18f*(v+.53f))/.16f)*soft((v+.55f)/.42f)+
-                        .95f*soft((u+.38f)/.38f)*soft((v+.9f-.09f*u*u)/.048f)+
-                        .34f*soft((u-.78f+.1f*v*v)/.08f)*soft((v-.33f)/.45f));
-                float a=.70f*ease((rr-.67f)/.32f)+.055f*fold+.095f*soft((d-1.86f)/1.08f);
-                if(vertical){
-                    // 只抬起玻璃肩部和侧壁。内折、亮唇都以实际圆弧为基准，中央仍透底。
-                    float shoulder=soft((Math.abs(v)-.735f)/.19f);
-                    float gleam=.5f+.5f*(float)Math.sin(5*v+u*2);
-                    float inside=soft((rr-.795f)/.084f);
-                    body-=.27f*inside*(.9f-.36f*gleam);
-                    a+=.30f*inside+.09f*shoulder*ease((rr-.59f)/.25f);
-                    shine=Math.min(1,shine+(.2f+.39f*shoulder+.22f*gleam)*soft((rr-.904f)/.044f)
-                            +.29f*shoulder*gleam*soft((rr-.68f)/.115f));
-                }
-                float reflection=(.26f+.70f*ease((rr-.23f)/.55f))*shine;
-                // 网格三角形边界不抗锯齿。竖键留一个透明纹素，再平滑过渡到内侧反射。
-                float coverage=vertical?ease((1-rr)*n*.5f-.5f):Math.min(1,.5f+d*n/26);
-                a=(a+(1-a)*reflection)*coverage;
-                float white=255*shine, f=1-shine;
-                colors[i*2*n+j]=Color.argb(byteValue(255*a),
-                        byteValue(white+f*((dark?74:165)*body+53*sky+24*(1-nz)+46*prism)),
-                        byteValue(white+f*((dark?120:206)*body+46*sky+26*(1-nz)+77*prism)),
-                        byteValue(white+f*((dark?156:240)*body+39*sky+31*(1-nz)+82*prism)));
-            }
-        }
-        return Bitmap.createBitmap(colors,n*2,n,Bitmap.Config.ARGB_8888);
-    }
-    // 到边后玻璃常态仅留 2.85dp。形变和回执共用光心，手机首页不调用。
     private static final float REST=SIDE_RADIUS+2.85f;
     private float tuck,spread,wall,anchor;
     private boolean returning;
@@ -251,9 +173,9 @@ final class Glass {
     // 中间、肩部、端部只取真实先后包络，网格和轮廓共用一条截面。
     private void contour(float power,float echo,float tip,boolean vertical){
         shape.rewind();
-        float end=54+2.55f*tip+1.08f*power, base=27+1.75f*power;
-        if(vertical) end*=SIDE_ASPECT*.5f;
-        // 纹理列仍按原图均分。轮廓另按弧角取样，圆头处加密，避免等距截面切出平角。
+        // 竖向声峰沿用固定的局部振幅，给 96dp 窗口两端的柔边留出空间。
+        float end=(vertical?SIDE_EXTENT:54)+2.55f*tip+1.08f*power, base=27+1.75f*power;
+        // 截面沿长轴均分，轮廓另按弧角取样，圆头处加密，避免等距截面切出平角。
         for(int i=0;i<=SEGMENTS;i++){
             float v=2f*i/SEGMENTS-1;
             float radius=base+3.8f*power*soft(1.95f*v)+2.48f*echo*soft((Math.abs(v)-.56f)*3.8f);
@@ -310,7 +232,10 @@ final class Glass {
         c.drawPath(shape,paint);
     }
     private final Matrix lightPosition=new Matrix();
+    private float press,pullX,pullY;
+    void flex(float amount){press=amount;}
     void touchLight(float x,float y) {
+        pullX=x-.5f;pullY=y-.5f;
         lightPosition.setTranslate(94*(x-.5f),46*(y-.5f));
         contact.setLocalMatrix(lightPosition);
     }
@@ -321,46 +246,35 @@ final class Glass {
     }
     private final Shader edge=new LinearGradient(-25,-55,28,55,
             new int[]{0xffffffff,0x80dafbff,0x4e6fc8ff,0xf0e5ffff},null,CLAMP);
-    private final Shader frost=new LinearGradient(-28,-56,33,58,0xafffffff,0x294b99f7,CLAMP);
-    void glass(Canvas c,float x,float y,float r) {
-        c.save();
-        c.translate(x,y);
-        c.scale(r/60,r/60);
-        fill(dark?0xc017395d:0xcdf6faff);
-        c.drawCircle(0,0,59,paint);
-        shade(frost);
-        paint.setAlpha(dark?56:101);
-        c.drawCircle(0,0,59,paint);
-        line(edge,2.2f);
-        paint.setAlpha(dark?95:236);
-        c.drawCircle(0,0,58,paint);
+    float tiltX,tiltY;
+    void tilt(float x,float y){ tiltX=x;tiltY=y; }
+    private final Shader dome=new LinearGradient(0,-19,0,19,
+            new int[]{0x91ffffff,0x27ffffff,0x07f4f6f8,0x12808a97,0x69f8fbff},
+            new float[]{0,.19f,.54f,.84f,1},CLAMP);
+    // API 31–32 与软件画布仅叠加透光面和两段弧光，保留下层正文的原始清晰度。
+    private void dome(Canvas c,int slot,float x,float y,float cx,float cy,boolean pressed,float px,float py){
+        if(optics!=null && c.isHardwareAccelerated()){
+            optics.draw(c,slot,x,y,cx,cy,d(19),this,pressed?1:0,px/38,py/38,0,0,0);
+            return;
+        }
+        c.save();c.translate(x,y);c.scale(density,density);
+        fill(dark?0x33515760:0x48ffffff);c.drawCircle(0,0,19,paint);
+        shade(dome);paint.setAlpha(pressed?230:158);
+        c.drawCircle(0,0,19,paint);
+        float drift=tiltX*48-tiltY*32;
+        stroke(0xeaffffff,.82f);
+        c.drawArc(-18.5f,-18.5f,18.5f,18.5f,193+drift,84,false,paint);
+        stroke(dark?0xbce5ebf0:0xebffffff,.98f);
+        c.drawArc(-18,-18,18,18,22+drift,66,false,paint);
         c.restore();
     }
     private static final float[] axis=new float[73];
     static {
         for(int i=0;i<axis.length;i++) axis[i]=-(float)Math.cos(i*Math.PI/72);
     }
-    // 仅缓存主水线下方的窄渐变条，沿同一截面铺开，避免描边叠成几条色带。
-    private final float[] causticMesh=new float[axis.length*4];
-    private static final Bitmap caustic=causticStrip();
-    private static Bitmap causticStrip(){
-        Bitmap strip=Bitmap.createBitmap(2,32,Bitmap.Config.ARGB_8888);
-        Paint tint=new Paint();
-        tint.setShader(new LinearGradient(0,0,0,32,
-                new int[]{0x206ebcd7,0x976cbad8,0x6989dceb,0x2abaf7f2,0x00affcef},
-                new float[]{0,.24f,.48f,.73f,1},CLAMP));
-        new Canvas(strip).drawRect(0,0,2,32,tint);
-        return strip;
-    }
-    private final Path sea=new Path(),lee=new Path(),curl=new Path(),water=new Path();
-    private final Shader nearWater=new LinearGradient(-54,0,54,0,
-            new int[]{0xff6fc1de,0xff7fd2e2,0xff94b2ee},null,CLAMP);
-    private final Shader distantWater=new LinearGradient(-54,0,54,0,0xff9cc4f2,0xffd4b4f2,CLAMP);
-    private final Shader lip=new LinearGradient(-54,0,54,0,
-            new int[]{0x1affffff,0xe8f4ffff,0xa3fff0cf,0xfaffead0,0x26ffffff},
-            new float[]{0,.21f,.49f,.76f,1},CLAMP);
-    private final Shader beam=new LinearGradient(-38,0,38,0,
-            new int[]{0x00b7feff,0x59b7feff,0xe6fffff5,0x49aafffa,0x00c7fbff},null,CLAMP);
+    private final Path sea=new Path();
+    private final Shader silver=new LinearGradient(-54,0,54,0,
+            new int[]{0x00ffffff,0xbff8faff,0xffffffff,0xd6fcfdff,0x00ffffff},null,CLAMP);
     private void strand(Canvas c,Path path,Shader color,float width,float alpha){
         line(color,width);
         paint.setAlpha(byteValue(255*alpha));
@@ -374,126 +288,102 @@ final class Glass {
         if(vertical) c.rotate(-90);
         c.scale(vertical?.5f:1,vertical?SIDE_ASPECT:1);
         float p=reduced?.37f:motion.center, aft=reduced?.37f:motion.echo,tip=reduced?.37f:motion.tip;
-        float level=.76f+.24f*(.38f*p+.36f*aft+.26f*tip),thin=vertical?.53f:1;
-        float light=level*.45f;
-        float tilt=18*(p-aft)+9*(aft-tip);
+        float thin=vertical?.50f:1;
         float end=vertical?54+11*p:54+2.55f*tip+1.08f*p;
-        sea.rewind();lee.rewind();curl.rewind();
+        sea.rewind();
         for(int i=0;i<=72;i++){
             float u=axis[i],x=end*u;
             float front=Motion.surface(u,p,aft,tip,vertical);
-            float lag=Motion.surface(u,.32f*p+.68f*aft,.38f*aft+.62f*tip,tip,vertical);
-            float back=.74f*lag+.043f+.11f*u;
-            float ray=.67f*front+.33f*lag+.21f-.125f*u*u;
-            // 边端按实际截面高度逐渐汇入玻璃，折光跟在主峰后面。
             float cap=Math.max(0,2*Math.abs(u)-1);
             float radius=vertical?27:27+1.75f*p+3.8f*p*soft(1.95f*u)+
                     2.48f*aft*soft((Math.abs(u)-.56f)*3.8f);
             float half=radius*(float)Math.sqrt(1-cap*cap);
-            float y=front*half,z=back*half,q=ray*half;
-            int row=i*2,bottom=row+axis.length*2;
-            causticMesh[row]=causticMesh[bottom]=x;
-            causticMesh[row+1]=y;
-            causticMesh[bottom+1]=y+thin*(8.8f+1.5f*aft)*Math.min(1,half/12);
-            if(i==0){sea.moveTo(x,y);lee.moveTo(x,z);curl.moveTo(x,q);}
-            else {sea.lineTo(x,y);lee.lineTo(x,z);curl.lineTo(x,q);}
+            float y=front*half;
+            if(i==0) sea.moveTo(x,y); else sea.lineTo(x,y);
         }
-        // 两层液面错开，水下折光受近层裁切。只叠加透明光色，不铺实色底。
-        water.set(lee);water.lineTo(end,36);water.lineTo(-end,36);water.close();
-        shade(distantWater);paint.setAlpha(byteValue(16*light));c.drawPath(water,paint);
-        float shine=level*.75f*(dark?.63f:.79f);
-        lip.setLocalMatrix(null);
-        strand(c,lee,lip,2.2f*thin,.29f*shine);
-        water.set(sea);water.lineTo(end,36);water.lineTo(-end,36);water.close();
-        c.save();c.clipPath(water);
-        shade(nearWater);paint.setAlpha(byteValue(26*light));c.drawPath(water,paint);
-        fill(Color.WHITE);
-        paint.setAlpha(byteValue(153*light));
-        c.drawBitmapMesh(caustic,axis.length-1,1,causticMesh,0,null,0,paint);
-        // 水下亮部由一束渐消的折光衔接，不叠加平行色带。
-        transform.setTranslate(-tilt,0);beam.setLocalMatrix(transform);
-        strand(c,curl,beam,4.6f*thin,.11f*light);
-        strand(c,curl,beam,1.6f*thin,.20f*light);
-        transform.setScale(37,14*thin);transform.postTranslate(tilt,12-11*aft);
-        spot.setLocalMatrix(transform);shade(spot);paint.setAlpha(byteValue(37*light));
-        c.drawPath(water,paint);
+        // 只保留一条近乎无色的水线和紧贴的浅暗面。竖键纵向比例较大，按屏幕厚度补偿。
+        float alpha=dark?.65f:.98f;
+        c.translate(0,.96f*thin);
+        stroke(dark?0x21050609:0x31343a40,1.34f*thin);
+        c.drawPath(sea,paint);
+        c.translate(0,-.96f*thin);
+        strand(c,sea,silver,4*thin,.15f*alpha);
+        strand(c,sea,silver,1.08f*thin,alpha);
         c.restore();
-        transform.setTranslate(tilt*.42f,0);lip.setLocalMatrix(transform);
-        strand(c,sea,lip,5.6f*thin,.26f*shine);
-        strand(c,sea,lip,2.7f*thin,.49f*shine);
-        strand(c,sea,lip,1.36f*thin,.98f*shine);
-        c.restore();
+    }
+    private void sideBody(Canvas c){
+        if(!railFailed && Optics.supported(android.os.Build.VERSION.SDK_INT,c.isHardwareAccelerated())){
+            try{
+                if(rail==null) rail=new Optics.Rail();
+                rail.draw(c,this,shape);
+                return;
+            }catch(IllegalArgumentException | UnsupportedOperationException error){
+                railFailed=true;
+                rail=null;
+                android.util.Log.w("言漾","竖键着色器不可用，已切换清透模式");
+            }
+        }
+        // 旧系统沿真实收展轮廓画局部弧光，热区其余位置透明。
+        c.save();c.translate(2.4f,0);
+        stroke(dark?0x17000000:0x14313b46,4.2f);
+        c.drawPath(shape,paint);c.restore();
+        fill(dark?0x65353a40:0x60ffffff);
+        c.drawPath(shape,paint);
+        shade(dome);paint.setAlpha(dark?82:119);
+        c.drawPath(shape,paint);
+        transform.setTranslate(tiltY*36,tiltX*22);
+        silk.setLocalMatrix(transform);
+        line(silk,3.6f);paint.setAlpha(82);c.drawPath(shape,paint);
+        stroke(dark?0x9ddee3e9:0x89777e86,27/d(SIDE_RADIUS));
+        c.drawPath(shape,paint);
+        glint(c,-58+tiltX*48,24-tiltY*3,38,.93f);
+        glint(c,58-tiltX*48,-24+tiltY*3,38,.84f);
     }
     void liquid(Canvas c,float x,float y,float r,boolean vertical,boolean pressed,
                 Motion motion,boolean draining,Phone.Cue cue,long elapsedMs,boolean reduced){
         boolean active=motion!=null;
+        speaking=active && !draining && cue==null && !reduced && motion.fade>0?motion:null;
         boolean good=cue==Phone.Cue.VERIFIED && elapsedMs>=0 && elapsedMs<940;
         boolean warning=cue==Phone.Cue.COPIED || cue==Phone.Cue.CHECK ||
                 cue==Phone.Cue.FAILED || cue==Phone.Cue.NETWORK || cue==Phone.Cue.HELD;
         float p=active&&!reduced?motion.center:0, aft=active&&!reduced?motion.echo:0;
         float tip=active&&!reduced?motion.tip:0;
+        boolean gpu=!vertical && optics!=null && c.isHardwareAccelerated();
+        if(gpu) optics.draw(c,3,x,y,x,y,r,this,press,pullX,pullY,p,aft,tip);
         contour(p,aft,tip,vertical);
         c.save();
         c.translate(x,y);
         if(vertical) c.rotate(90);
         c.scale(r/27,r/27);
-        if(skin==null || skinNight!=dark || skinSide!=vertical){
-            skin=surface(vertical);
-            skinSide=vertical;
-            skinNight=dark;
+        if(!vertical && press!=0){
+            c.translate(press*pullX*4,press*pullY*3);
+            c.scale(1+.048f*press,1-.103f*press);
         }
-        if(!vertical && backing!=null){
-            if(lens==null || lx!=x || ly!=y || lr!=r){
-                lx=x;ly=y;lr=r;
-                lens=refract(backing,x,y,r);
-                shadow.setColor(dark?0x65050d1e:0x23527498);
-                shadow.setShadowLayer(7,0,3,dark?0x65000714:0x5340648c);
-            }
-            c.drawPath(shape,shadow);
-            // 折射仅采自己的底图，原位替换避免重复覆盖系统合成的透色。
-            shade(lens);
-            paint.setBlendMode(BlendMode.SRC);
-            c.drawPath(shape,paint);
-            paint.setBlendMode(null);
-        }
-        float density=active?.057f+.041f*p:draining?.081f:pressed?.055f:.025f;
-        fill(alpha(dark?0xffa7ddff:0xff78c4fc,byteValue(density*255)));
-        c.drawPath(shape,paint);
-        fill(Color.WHITE);
-        c.drawBitmapMesh(skin,SEGMENTS,1,mesh,0,null,0,paint);
         if(vertical){
-            stroke(dark?0xa6cee9ff:0x955481a2,27/r);
+            sideBody(c);
+        }else if(!gpu){
+            fill(dark?0x3155585f:0x49ffffff);
             c.drawPath(shape,paint);
-            if(tuck>0 && tuck<1){
-                // 折光落在真实弯曲的内沿上，随接触线分开、消退，不另画波纹。
-                float phase=returning?1-tuck:tuck+spread*(1-2*tuck);
-                int step=Math.round(SEGMENTS*.43f*ease((phase-.14f)/.58f));
-                float light=returning?pulse(phase)*spread:pulse(tuck);
-                for(int side=-1;side<=1;side+=2){
-                    int i=SEGMENTS+side*step*2+(wall<0?2*(SEGMENTS+1):0);
-                    glint(c,mesh[i],mesh[i+1]+wall*3,27,.77f*light);
-                }
+            shade(dome);paint.setAlpha(dark?87:123);
+            c.drawPath(shape,paint);
+            glint(c,-28+tiltX*28,-26+tiltY*2,23,.94f);
+            glint(c,25-tiltX*25,26-tiltY*1.6f,23,.83f);
+        }
+        if(vertical && tuck>0 && tuck<1){
+            // 折光落在真实弯曲的内沿上，随接触线分开、消退，不另画波纹。
+            float phase=returning?1-tuck:tuck+spread*(1-2*tuck);
+            int step=Math.round(SEGMENTS*.43f*ease((phase-.14f)/.58f));
+            float light=returning?pulse(phase)*spread:pulse(tuck);
+            for(int side=-1;side<=1;side+=2){
+                int i=SEGMENTS+side*step*2+(wall<0?2*(SEGMENTS+1):0);
+                glint(c,mesh[i],mesh[i+1]+wall*3,27,.77f*light);
             }
         }
         if(active && !draining && cue==null) tide(c,motion,vertical,reduced);
-        if(active||draining){
-            boolean colorful=active && !draining && cue==null && !reduced && motion.energy>0;
-            if(!colorful){
-                transform.setRotate(active?motion.phase()*360:0);
-                flow.setLocalMatrix(transform);
-                line(flow,vertical?1.85f:1.05f);
-                paint.setAlpha(byteValue(119+65*p+(active?46*motion.energy:0)));
-                c.drawPath(shape,paint);
-            }
-            // 折光只沿两侧内壁掠向端部，中央仍透出原底。
-            for(int side=-1;side<=1;side+=2){
-                glint(c,side*5,-side*(24+4*p),34,.14f+.68f*p);
-                glint(c,side*(vertical?60:25),-side*(24+2*aft),31,.64f*aft);
-                glint(c,side*(vertical?87:46),-side*18,24,.67f*tip);
-            }
-            if(colorful) spectrum(c,motion,vertical);
-        }
-        if(pressed){
+        if(speaking!=null && (vertical?rail==null:!gpu))
+            softMetal(c,shape,0,0,vertical?2.4f:1,vertical?-90:0);
+        if(vertical && draining) glint(c,12,-21,53,.57f);
+        if(pressed && !gpu){
             shade(contact);
             c.drawPath(shape,paint);
         }
@@ -507,33 +397,13 @@ final class Glass {
             paint.setAlpha(byteValue(amount*255));
             c.drawPath(shape,paint);
         } else if(warning){
-            int tint=cue==Phone.Cue.COPIED?0xfffaad43:cue==Phone.Cue.CHECK||cue==Phone.Cue.HELD?0xff8ab5cf:0xffea635a;
+            int tint=cue==Phone.Cue.COPIED?0xfffaad43:cue==Phone.Cue.CHECK||cue==Phone.Cue.HELD?0xff8ab5cf:dark?0xffea635a:0xffdc4522;
             stroke(alpha(tint,218),1.6f);
             c.drawPath(shape,paint);
             fill(alpha(tint,72));
             c.drawPath(shape,paint);
         }
         c.restore();
-        if(warning) receipt(c,x,y,vertical?r*1.65f:r,cue);
-    }
-    void receipt(Canvas c,float x,float y,float r,Phone.Cue cue) {
-        float q=r/42f;
-        stroke(dark?Color.WHITE:0xff0b3159,3.4f*q);
-        if(cue==Phone.Cue.HELD){
-            c.drawRoundRect(x-10*q,y-17*q,x+10*q,y+17*q,4*q,4*q,paint);
-            c.drawLine(x-3*q,y+11*q,x+3*q,y+11*q,paint);
-        } else if(cue==Phone.Cue.COPIED){
-            c.drawRoundRect(x-7*q,y-18*q,x+15*q,y+9*q,4*q,4*q,paint);
-            c.drawLine(x-15*q,y-8*q,x-15*q,y+17*q,paint);
-            c.drawLine(x-15*q,y+17*q,x+6*q,y+17*q,paint);
-        } else if(cue==Phone.Cue.CHECK){
-            c.drawOval(x-18*q,y-11*q,x+18*q,y+11*q,paint);
-            c.drawCircle(x,y,4*q,paint);
-        } else {
-            c.drawCircle(x,y,17*q,paint);
-            c.drawLine(x,y-8*q,x,y+2*q,paint);
-            c.drawPoint(x,y+9*q,paint);
-        }
     }
     private final Path symbol=new Path();
     private final Shader bead=new RadialGradient(-8,-11,40,
@@ -599,35 +469,96 @@ final class Glass {
         c.drawPath(symbol,paint);
         c.restore();
     }
-    // 点光源由亮心、稳定色缘和短晕组成。仅等待和异常改变节奏，已连没有周期动画。
-    private static Shader lamp(int core,int tint,int edge){
-        return new RadialGradient(0,0,1,new int[]{core,tint,edge,alpha(tint,65),alpha(tint,0)},
-                new float[]{0,.29f,.49f,.52f,1},CLAMP);
-    }
-    private final Shader readyLamp=lamp(0xffb0ffdc,0xff27e89c,0xff00885c);
-    private final Shader waitingLamp=lamp(0xfffff4c6,0xffffcb43,0xffbe7607);
-    private final Shader errorLamp=lamp(0xffffd9d7,0xffff5c65,0xffbe2340);
-    void status(Canvas c,float x,float y,Link.Status status,boolean failed,long age) {
-        glass(c,x,y,d(19));
-        if(!failed && (status==Link.Status.UNPAIRED || status==Link.Status.OFFLINE)){
-            stroke(subtle(),d(1.9f));
-            c.drawCircle(x,y,d(6.6f),paint);
-            return;
+    enum Signal {
+        OFF("未连接",0xff537db2), LINKING("正在连接",0xffffac26),
+        LOCAL("同网已连",0xff00d598), REMOTE("跨网已连",0xff00beff), ERROR("连接异常",0xffff492d);
+        final String label;
+        final int color;
+        final Shader core,scatter,ring;
+        Signal(String label,int tint){
+            this.label=label;color=tint;
+            core=new RadialGradient(-.8f,-1.15f,4.9f,
+                    new int[]{0xffffffff,mix(tint,Color.WHITE,68),tint,mix(tint,0xff143269,52)},
+                    new float[]{0,.24f,.61f,1},CLAMP);
+            scatter=new RadialGradient(0,0,14,new int[]{alpha(tint,164),alpha(tint,71),alpha(tint,0)},
+                    new float[]{0,.38f,1},CLAMP);
+            ring=new SweepGradient(0,0,new int[]{alpha(tint,124),alpha(tint,36),alpha(tint,194),
+                    alpha(tint,74),alpha(tint,27),alpha(tint,160),alpha(tint,124)},null);
         }
-        float glow=age<0?0:(float)(.5-.5*Math.cos(age*Math.PI/(failed?235:820)));
-        boolean steady=status==Link.Status.READY && !failed;
-        float radius=d(steady?15:13+3*glow);
-        c.save();
-        c.translate(x,y);
-        c.scale(radius,radius);
-        shade(failed?errorLamp:steady?readyLamp:waitingLamp);
-        if(!steady && age>=0) paint.setAlpha((int)(188+67*glow));
-        c.drawCircle(0,0,1,paint);
+    }
+    private void comet(Canvas c,long age){
+        float head=360*(age%1100)/1100f;
+        for(int i=8;i>=1;i--){
+            stroke(i==1?0xfffff7c9:alpha(0xffffa015,126-10*i),i==1?1.85f:1.45f);
+            c.drawArc(-16,-16,16,16,head-13.5f*i,13.5f*i,false,paint);
+        }
+    }
+    private final Shader sapphire=new LinearGradient(0,-3.7f,0,3.7f,
+            new int[]{0xff203b65,0xff476f9d,0xffb5dffa},null,CLAMP);
+    void status(Canvas c,float x,float y,Signal signal,long age,float energy,
+                boolean pressed,float px,float py){
+        dome(c,0,x,y,x,y,pressed,px,py);
+        c.save();c.translate(x,y);c.scale(density,density);
+        boolean error=signal==Signal.ERROR,linking=signal==Signal.LINKING;
+        float ripple=age>=0 && age<600 && !linking && !error?age/600f:1;
+        float beat=error && age>=0 && age<840?pulse((age%420)/385f):0;
+        if(signal==Signal.OFF){
+            fill(0xafffffff);c.drawCircle(0,.6f,4,paint);
+            shade(sapphire);c.drawCircle(0,0,3.65f,paint);
+            stroke(0x6a142f56,.65f);c.drawArc(-3.5f,-3.5f,3.5f,3.5f,190,158,false,paint);
+        }else{
+            line(signal.ring,1.42f);
+            paint.setAlpha(byteValue(191+60*beat+30*energy));
+            c.drawCircle(0,0,16,paint);
+            if(linking && age>=0) comet(c,age);
+            if(ripple<1){
+                stroke(alpha(signal.color,byteValue(188*(1-ripple))),1.15f);
+                c.drawCircle(0,0,4+12*ease(ripple),paint);
+            }
+            c.save();
+            float scale=1+.29f*beat+.13f*energy+.16f*pulse(ripple);
+            c.scale(scale,scale);
+            shade(signal.scatter);paint.setAlpha(byteValue(185+70*beat+42*energy));
+            c.drawCircle(0,0,14,paint);
+            c.restore();
+            gem(c,signal,3.55f+.18f*energy+.18f*beat);
+        }
         c.restore();
     }
-    void more(Canvas c,float x,float y) {
-        glass(c,x,y,d(19));
+    private void gem(Canvas c,Signal signal,float radius){
+        shade(signal.core);
+        c.drawCircle(0,0,radius,paint);
+    }
+    void standby(Canvas c,float x,float y,float amount){
+        c.save();c.translate(x,y);
+        float scale=d(1-.58f*amount);
+        c.scale(scale,scale);
+        Signal amber=Signal.LINKING;
+        c.save();c.scale(.61f,.61f);
+        shade(amber.scatter);paint.setAlpha(122);c.drawCircle(0,0,14,paint);
+        c.restore();
+        fill(0x7d593a17);c.drawCircle(0,.22f,4.15f,paint);
+        gem(c,amber,3.72f);
+        stroke(0xdffffbf1,.53f);
+        c.drawArc(-3.96f,-3.96f,3.96f,3.96f,191+38*tiltX-24*tiltY,89,false,paint);
+        c.restore();
+    }
+    void arrow(Canvas c,float x,float y,float cx,float cy,boolean up,boolean pressed){
+        dome(c,2,x,y,cx,cy,pressed,0,0);
+        c.save();c.translate(x,y);c.scale(density,density);
+        // 直接画对称的圆头线段，不随系统字体或字形基线偏移。
+        if(up) c.scale(1,-1);
+        stroke(ink(),2.05f);
+        c.drawLine(0,-8,0,7.5f,paint);
+        c.drawLine(-6.8f,1.2f,0,8,paint);
+        c.drawLine(6.8f,1.2f,0,8,paint);
+        c.restore();
+    }
+    void more(Canvas c,float x,float y,boolean pressed,float px,float py){
+        dome(c,1,x,y,x,y,pressed,px,py);
+        c.save();c.translate(x,y);c.scale(density,density);
         fill(ink());
-        for(int i=-1;i<=1;i++) c.drawCircle(x+i*d(6.9f),y,d(1.95f),paint);
+        for(int i=-1;i<=1;i++) c.drawCircle(i*6.55f,0,1.85f,paint);
+        c.restore();
     }
 }

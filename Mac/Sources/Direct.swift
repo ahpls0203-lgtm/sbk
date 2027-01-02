@@ -36,7 +36,7 @@ private final class PhonePipe {
                 switch state {
                 case .ready:
                     // 可选能力标记仅供同网客户端决定是否发送编辑锁，不参与配对身份验证。
-                    self.send("challenge " + self.nonce.wire64,self.remote ? Data() : Data("EDITOR".utf8))
+                    self.send("challenge " + self.nonce.wire64,Data("EDITOR".utf8))
                     self.read()
                 case .failed, .cancelled: self.close()
                 default: break
@@ -89,7 +89,7 @@ private final class PhonePipe {
 @MainActor
 final class DirectServer {
     private var identity: PeerIdentity
-    private let site:RelaySite?
+    private var site:RelaySite?
     let relayOnly:Bool
     private let pairingMode:Bool
     var recruiting:Bool { pairingMode && !paired }
@@ -106,7 +106,33 @@ final class DirectServer {
     var backup:Bool { auxiliary != nil || preparingBackup != nil }
     private var tunnel:RelayTunnel?
     private(set) var relayStatus = ""
-    var canRelay:Bool { site != nil && identity.route != nil && paired }
+    var canRelay:Bool { site?.valid == true && identity.route != nil && paired }
+    // 仅在业务空闲且已配对时由用户切换。保留同网监听器、线路号和设备授权，不续投。
+    var stationBusy:() -> Bool = { false }
+    var canChangeSite:Bool { paired && !stopped && !approving && pending == nil && !checking && !stationBusy() }
+    func accepts(_ next:RelaySite) -> Bool {
+        canChangeSite && next.valid && (identity.remoteSite.map(next.permits) ?? true)
+    }
+    func changeSite(_ next:RelaySite) {
+        guard accepts(next) else { return }
+        let standby = backup
+        disableBackup()
+        site = next
+        if relayOnly, let port = listener.port { openTunnel(port) }
+        else if standby { setBackup(true) }
+        onState()
+    }
+    private func openTunnel(_ port:NWEndpoint.Port) {
+        guard tunnel == nil, let site, site.valid, let route = identity.route else { return }
+        let pipe = RelayTunnel(site,route:route,port:port)
+        tunnel = pipe
+        pipe.status = { [weak self,weak pipe] label in
+            guard let self, let pipe, self.tunnel === pipe else { return }
+            self.relayStatus = label
+            self.onState()
+        }
+        pipe.open()
+    }
     var pairing:Data? { identity.phoneKey.map { identity.pin + $0 } }
     // 站点准入只用传输行中原始 ASCII 串的摘要，不导出相遇号、证书或对端身份。
     nonisolated static func fingerprint(_ route:String) -> String? {
@@ -141,6 +167,14 @@ final class DirectServer {
     var paired: Bool { identity.phoneKey != nil }
     var onState: () -> Void = {}
     var onFailure: (String) -> Void = { _ in }
+    var deferredText = false
+    var routeInfo:() -> VoiceRoute? = { nil }
+    var outputMode:Data {
+        if let route = routeInfo() {
+            return Data((route.deferredText ? "FINAL" : route.onlyFinal ? "MESSAGE" : "").utf8)
+        }
+        return deferredText ? Data("FINAL".utf8) : Data()
+    }
     var service: () -> String? = { nil }
     var onFrame: (PhoneFrame) -> Bool = { _ in false }
     var onDisconnect: () -> Void = {}
@@ -157,10 +191,11 @@ final class DirectServer {
              persist:(PeerIdentity) throws -> Void) throws {
             var next=identity
             if let required=next.remoteSite {
-                guard remote && !pairing, required==site?.fingerprint, next.remoteApproved != nil, next.approved==nil else {
-                    throw Notice("此手机仅限原站点跨网连接，请选择已配对开启跨网")
+                guard remote && !pairing, site?.permits(required) == true, next.remoteApproved != nil, next.approved==nil else {
+                    throw Notice("此手机仅限原站点或已签名授权的迁移站点跨网连接")
                 }
             }
+            guard site?.valid != false else { throw Notice("站点清单已过期") }
             if pairing {
                 guard remote, site != nil, host=="127.0.0.1", port==0 else { throw Notice("本版未配置跨网服务") }
                 guard next.phoneKey==nil else { throw Notice("已有配对，请直接连接或先确认解除配对") }
@@ -234,17 +269,7 @@ final class DirectServer {
                 case .ready:
                     if source === self.listener { self.listening=true }
                     if self.recruiting { self.onState(); return }
-                    if viaRelay, self.tunnel == nil, let site=self.site,
-                       let route=self.identity.route, let port=source.port {
-                        let pipe=RelayTunnel(site,route:route,port:port)
-                        self.tunnel=pipe
-                        pipe.status = { [weak self,weak pipe] label in
-                            guard let self, let pipe, self.tunnel === pipe else { return }
-                            self.relayStatus=label
-                            self.onState()
-                        }
-                        pipe.open()
-                    }
+                    if viaRelay, let port=source.port { self.openTunnel(port) }
                     if self.paired { self.onState() } else { self.invite() }
                 case .failed(let error), .waiting(let error):
                     if source === self.auxiliary {
@@ -370,6 +395,13 @@ final class DirectServer {
     }
     private func clearInvitation() { token = nil; invitation = nil }
     private func tick() {
+        if site?.valid == false {
+            if relayOnly { stop(); onFailure("站点清单已过期，请导入新版"); return }
+            disableBackup()
+            site = nil
+            relayStatus = "站点清单已过期，同网继续可用"
+            onState()
+        }
         if recruiting && (token != nil || pending != nil) && now >= expires {
             cancelInvitation("配对已超时，请重新生成配对码")
         } else if token != nil && now >= expires { clearInvitation(); onState() }
@@ -379,7 +411,11 @@ final class DirectServer {
         let f = frame.fields
         if current === pipe {
             pipe.deadline = now + 7
-            if f == ["ping"] && frame.body.isEmpty { pipe.send("pong"); return }
+            if f == ["ping"] && frame.body.isEmpty {
+                // 仅在已配对的常规心跳带上出稿方式。旧手机会忽略附体，VR1 线路仍为原有三段。
+                pipe.send("pong",outputMode)
+                return
+            }
             if !onFrame(frame) { pipe.close() }
             return
         }
@@ -437,7 +473,7 @@ final class DirectServer {
             if self.recruiting {
                 guard self.now < pipe.deadline, let name=self.service() else { pipe.close();return }
                 self.awaitingConfirmation=next
-                pipe.send("ready " + name,Data("VR1".utf8))
+                pipe.send("ready " + name,Data("VR1 PAD".utf8))
                 self.onState()
                 return
             }
@@ -457,8 +493,8 @@ final class DirectServer {
         if pipe.remote { tunnel?.authenticated() }
         pipe.deadline = now + 7
         for other in connections where other !== pipe { other.close() }
-        // 附体只发给身份验证通过的同网对端。旧客户端忽略附体。
-        var extras = "VR1"
+        // 跨网只声明能力，旧手机忽略附体。授权必须另由 Mac 本次主动开启。
+        var extras = remote ? "VR1 PAD" : "VR1"
         if !remote, let site, let route = identity.route { extras += " " + site.fingerprint + " " + route }
         if acknowledge { pipe.send("pong") }
         else { pipe.send("ready " + name,Data(extras.utf8)) }
@@ -493,11 +529,15 @@ final class DirectServer {
     }
 }
 
-// 站点只来自发行资源，不用配对码或服务器返回值替换信任根或主机。
+// 仅使用发行资源或已离线验签的站点，邀请与服务器都不能指定新地址。
 struct RelaySite: Sendable {
     let host:String
     let port:NWEndpoint.Port
     let certificate:Data
+    let authorized:Set<String>
+    let expires:Int64?
+    var valid:Bool { expires.map { $0 > Int64(Date().timeIntervalSince1970) } ?? true }
+    func permits(_ pin:String) -> Bool { valid && (fingerprint == pin || authorized.contains(pin)) }
     var fingerprint:String { Data(SHA256.hash(data:certificate)).wire64 }
 
     static func bundled() -> Self? {
@@ -506,7 +546,9 @@ struct RelaySite: Sendable {
               let cert = try? Data(contentsOf:root.appendingPathComponent("server.der")) else { return nil }
         return Self(endpoint:line,certificate:cert)
     }
-    init?(endpoint:String,certificate:Data) {
+    init?(endpoint:String,certificate:Data,authorized:Set<String> = [],expires:Int64? = nil) {
+        self.authorized = authorized
+        self.expires = expires
         var line = endpoint
         if line.last?.isNewline == true { line.removeLast() }
         let fields = line.components(separatedBy:":")
@@ -529,7 +571,7 @@ struct RelaySite: Sendable {
         sec_protocol_options_set_tls_server_name(options,host)
         sec_protocol_options_set_verify_block(options,{ _, trust, done in
             let chain = sec_trust_copy_ref(trust).takeRetainedValue()
-            guard let leaf = (SecTrustCopyCertificateChain(chain) as? [SecCertificate])?.first,
+            guard valid, let leaf = (SecTrustCopyCertificateChain(chain) as? [SecCertificate])?.first,
                   SecCertificateCopyData(leaf) as Data == certificate,
                   SecTrustSetPolicies(chain,SecPolicyCreateSSL(true,host as CFString)) == errSecSuccess,
                   SecTrustSetAnchorCertificates(chain,[leaf] as CFArray) == errSecSuccess,
@@ -639,7 +681,7 @@ private final class RelayTunnel {
         self.port = port
     }
     func open() {
-        guard outer == nil else { return }
+        guard outer == nil, site.valid else { return }
         let connection = site.connect()
         outer = connection
         status("正在连接跨网站点")
@@ -699,7 +741,7 @@ private final class RelayTunnel {
         backoff = 1
         timer?.cancel()
         timer = nil
-        status("跨网已连接 · 仅听写")
+        status("跨网已连接")
     }
     private func pipe(_ input:NWConnection,_ output:NWConnection,owner:NWConnection) {
         input.receive(minimumIncompleteLength:1,maximumLength:65536) { [weak self] data,_,done,error in

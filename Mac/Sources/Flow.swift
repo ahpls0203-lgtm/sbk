@@ -1,6 +1,7 @@
 import Foundation
 
 struct Flow {
+    var deferredText = false
     private(set) var phase = 0.14
     private(set) var level = 0.0
     private(set) var wave = Array(repeating: 0.0, count: 33)
@@ -9,6 +10,7 @@ struct Flow {
     private var lastText = -Double.infinity
     private var high = 0
     private(set) var energy = 0.0
+    private(set) var fade = 0.0, surge = 0.0
     private(set) var settled = false
     private var pace = 0.0
     private var speed = 0.0
@@ -52,6 +54,8 @@ struct Flow {
     mutating func settle() {
         settled = true
         energy = 0
+        fade = 0
+        surge = 0
         level = 0
         speed = 0
         input = 0
@@ -61,6 +65,7 @@ struct Flow {
     // 组合键续录沿用原色段位置和已见字数，绝不重放暂停前的声音或返字。
     func resuming(at now:Double) -> Flow {
         var next = Flow()
+        next.deferredText = deferredText
         next.phase = phase
         next.high = high
         next.previous = now
@@ -91,6 +96,8 @@ struct Flow {
         let t = max(0,min(1,(0.56 - (now-lastText))/0.28))
         let text = t*t*(3-2*t)
         energy = max(0.84*voice,text)
+        fade = voice
+        surge = pace*text
         guard energy > 0 else { speed = 0; return }
         let goal = (0.23 + 0.10 * reflection) * voice + pace * text
         speed += (goal - speed) * (1 - exp(-dt / 0.065))
@@ -127,7 +134,7 @@ struct Flow {
         return Pressure(center:max(reflection,strength(0)),echo:strength(11),tip:strength(19))
     }
     func waiting(at now: Double) -> Bool {
-        guard !settled, let start = voiceSince else { return false }
+        guard !settled, !deferredText, let start = voiceSince else { return false }
         return now - lastVoice <= 0.65 && now - max(start, lastText) >= 3
     }
     func brightness(at now: Double) -> Double {

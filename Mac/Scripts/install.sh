@@ -1,9 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-sourceApp="$PWD/dist/言漾 VoxRipple.app"
+sourceApp="$PWD/dist/言漾.app"
 destination="${1:-$HOME/Applications}"
-target="$destination/言漾 VoxRipple.app"
+target="$destination/言漾.app"
 if [[ -e "$target" || -L "$target" ]]; then
     echo "目标已有同名应用，保留原样，请另选目录。" >&2
     exit 1

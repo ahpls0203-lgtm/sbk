@@ -1,4 +1,4 @@
-"""言漾 VoxRipple 双端提示音。只处理构建资源，不打开声音设备。"""
+"""言漾双端提示音。只处理构建资源，不打开声音设备。"""
 import argparse
 import math
 import struct
@@ -80,6 +80,10 @@ def write_pcm(file, pcm):
 def render(name, mac, folder):
     pcm = synthesize(name,mac)
     assert pcm[0] == pcm[-1] == 0 and 3700 < max(map(abs,pcm)) < 6300
+    if mac and name == 'failed':
+        # 原合成母带先完整过峰值和首尾门禁，再做播放增益，不改变时长或 Android 选音。
+        pcm = [round(v*10**(-6.5/20)) for v in pcm]
+        assert pcm[0] == pcm[-1] == 0 and 1750 < max(map(abs,pcm)) < 3000
     write_pcm(str(folder/(name+'.wav')),pcm)
 
 if __name__ == '__main__':

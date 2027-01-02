@@ -28,7 +28,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
     private var isolated: Bool { mode == .demo }
     private var live: Bool { mode == .normal && !terminating && conflict == nil && gate.check() }
     private var interactive: Bool { live && !demoOpen && !session.blocked }
-    private var name: String { InstanceGate.displayName + " " + InstanceGate.version }
+    private var name: String { InstanceGate.displayName }
     private var restoreListener = false
     private var closingDemo = false
     private var terminating = false
@@ -38,6 +38,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         app.delegate = instance
+        let main = NSMenu()
+        for (title, commands) in [
+            ("言漾", [("退出言漾", "terminate:", "q")]),
+            ("文件", [("关闭窗口", "performClose:", "w")]),
+            ("编辑", [("撤销", "undo:", "z"), ("重做", "redo:", "Z"), ("剪切", "cut:", "x"),
+                    ("拷贝", "copy:", "c"), ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a")])
+        ] {
+            let submenu = NSMenu(title:title)
+            for (label, action, key) in commands {
+                submenu.addItem(withTitle:label,action:NSSelectorFromString(action),keyEquivalent:key)
+            }
+            main.addItem(withTitle:title,action:nil,keyEquivalent:"").submenu = submenu
+        }
+        app.mainMenu = main
         withExtendedLifetime(instance) { app.run() }
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -58,6 +72,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
         }
         if mode == .check { runSample(check: true); return }
         if mode == .normal {
+            session.warmConnections = true
             guard gate.begin() else { pauseForConflict(); return }
             gate.interrupted = { [weak self] in self?.pauseForConflict() }
             if let data = UserDefaults.standard.data(forKey:"recentFaults"),
@@ -72,12 +87,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
             // 手机提示音只由已验证连接的反馈驱动，两路共享播放器，仍互斥。
             phone.sound = { [weak self] cue in
                 guard let self, self.interactive, !self.session.running else { return }
-                self.sounds.play(self.session.options.soundsOn ? cue : nil)
+                self.sounds.play(self.session.options.soundsOn ? cue : nil,volume:self.session.options.volume)
             }
             session.sound = { [weak self] cue in
                 guard let self else { return }
                 guard cue != nil, self.interactive, !self.phone.active else { self.sounds.stop(); return }
-                self.sounds.play(cue)
+                self.sounds.play(cue,volume:self.session.options.volume)
             }
         }
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -238,29 +253,34 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
             let idle = !session.running && !demoOpen && !phone.active
             let configured = session.options
             let service = configured.cloud && session.access.ready ? "千问已解锁" : configured.service
-            add("\(name)    \(service)   ·   \(session.keys.active ? configured.key.label : "仅菜单")")
+            add("\(name)    \(InstanceGate.version) · \(service)   ·   \(session.keys.active ? configured.key.label : "仅菜单")")
             if !demoOpen, !session.running, let summary = session.lastReceipt {
                 add("上次听写 · " + summary)
                 if session.message != session.receiptStatus { add(session.message) }
             } else { add(demoOpen ? "演示隔离中，关闭演示后恢复使用" : session.message) }
-            if let draft = session.draft {
+            if let draft = session.menuDraft {
                 add(draft.partial ? "复制中断前的片段" : "重新复制上次成稿",#selector(copyDraft),enabled:idle)
                 menu.items.last?.image = NSImage(systemSymbolName:"doc.on.doc",accessibilityDescription:nil)
             }
-            if !demoOpen, !session.receipts.isEmpty || session.draft != nil || !configured.terms.isEmpty {
+            if !demoOpen, !session.receipts.isEmpty || session.menuDraft != nil || !configured.terms.isEmpty {
                 let recent = NSMenu(title:"最近听写回执")
                 recent.autoenablesItems = false
                 for receipt in session.receipts {
                     recent.addItem(withTitle:receipt.label,action:nil,keyEquivalent:"").isEnabled = false
                 }
-                if !session.receipts.isEmpty && (session.draft != nil || !configured.terms.isEmpty) { recent.addItem(.separator()) }
+                if !session.receipts.isEmpty && (session.menuDraft != nil || !configured.terms.isEmpty) { recent.addItem(.separator()) }
                 func action(_ title:String, _ selector:Selector) {
                     let item = recent.addItem(withTitle:title,action:selector,keyEquivalent:"")
                     item.target = self
                     item.isEnabled = idle
                 }
-                if let draft = session.draft {
-                    if let original = draft.original, original != draft.text { action("复制上次识别原文",#selector(copyOriginal)) }
+                if let draft = session.menuDraft {
+                    if let original = draft.original, original != draft.text { action(draft.rewritten ? "复制改写前原文" : "复制上次识别原文",#selector(copyOriginal)) }
+                    for (index,item) in session.recentOriginals.enumerated() {
+                        let title = ["最近一次","前一次","再前一次"][index]
+                        action("复制" + title + "听写原稿 · " + String(item.text.count) + "字",#selector(copySaved(_:)))
+                        recent.items.last?.representedObject = item.id
+                    }
                     action("清除暂存稿",#selector(forget))
                 }
                 if let term = Self.termItem(configured.terms) {
@@ -285,20 +305,46 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
             } else if session.running {
                 add("本次听写    " + session.recordingClock)
                 durationItem = menu.items.last
-                add(configured.route.onlyFinal ? "停止并写入成稿" : "停止并写入原文", #selector(stop), enabled: session.recording)
-                if !configured.route.onlyFinal {
+                add(session.rewriting ? "停止并改写选区" : configured.route.onlyFinal ? "停止并写入成稿" : "停止并写入原文", #selector(stop), enabled: session.recording)
+                if !session.rewriting && !configured.route.onlyFinal {
                     add(configured.localRefine ? "停止并在本机整理" : "停止并用千问润色", #selector(refine),enabled:session.recording)
                 }
                 add("取消本次听写", #selector(cancel))
             } else {
                 add("开始听写", #selector(start), enabled: idle)
                 menu.items.last?.image = NSImage(systemSymbolName:"waveform",accessibilityDescription:nil)
+                let rewrite = NSMenu(title:"改写选中 · " + (configured.rewriteKey?.label ?? "菜单"))
+                rewrite.autoenablesItems = false
+                func choice(_ title:String,_ action:Selector?,_ on:Bool = false,_ tag:Int = -1) {
+                    let item = rewrite.addItem(withTitle:title,action:action,keyEquivalent:"")
+                    item.target = self
+                    item.isEnabled = idle && action != nil
+                    item.state = on ? .on : .off
+                    item.tag = tag
+                }
+                choice("用百炼改写选中文字",#selector(startRewrite))
+                choice(configured.route == .local ? "本机听指令，选区和指令文字发给百炼" :
+                       (configured.route.onlyFinal ? "用 Streaming 听指令，选区发给百炼" : "选区和语音指令将发送到百炼"),nil)
+                choice("仅主动改写时使用，可能计费",nil)
+                rewrite.addItem(.separator())
+                for model in [PolishModel.deepseek,.max] {
+                    choice(model.title + (model == .max ? " · 高精" : " · 默认"),#selector(changeRewriteModel(_:)),
+                           configured.rewriteModel == model,model == .max ? 1 : 0)
+                }
+                rewrite.addItem(.separator())
+                choice("仅从菜单启动",#selector(changeRewriteKey(_:)),configured.rewriteKey == nil)
+                for key in Binding.allCases where key != configured.key {
+                    choice(key.label + " 单按启停",#selector(changeRewriteKey(_:)),configured.rewriteKey == key,key.rawValue)
+                }
+                menu.addItem(withTitle:rewrite.title,action:nil,keyEquivalent:"").submenu = rewrite
                 let toggleTitle = session.keys.active ? "暂停全局按键" : configured.listen ? "停止自动恢复全局按键" : "启用全局按键"
                 add(toggleTitle, #selector(toggle), enabled: idle)
             }
             menu.addItem(.separator())
             add(phone.title, #selector(showPhone), enabled: !demoOpen && (!session.running || phone.isOn))
             add("跨网配对…", #selector(pairRemote), enabled:idle)
+            let sites = phone.siteMenu()
+            menu.addItem(withTitle:sites.title,action:nil,keyEquivalent:"").submenu = sites
             add("设置…", #selector(showSettings), key: ",", enabled: idle)
         }
         menu.addItem(.separator())
@@ -313,6 +359,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
         phone.show()
     }
     @objc private func quit() { NSApp.terminate(nil) }
+    @objc private func startRewrite() { if interactive { session.beginRewrite() } }
+    @objc private func changeRewriteKey(_ sender:NSMenuItem) {
+        guard interactive, !session.running, !phone.active else { return }
+        session.options.rewriteBinding = Binding(rawValue:sender.tag)?.rawValue
+        session.keys.rewriteKey = session.options.rewriteKey
+        session.options.save()
+        settings?.changedFromMenu(session.options)
+    }
+    @objc private func changeRewriteModel(_ sender:NSMenuItem) {
+        guard interactive, !session.running, !phone.active else { return }
+        session.options.preciseRewrite = sender.tag == 1
+        session.options.save()
+        settings?.changedFromMenu(session.options)
+    }
     @objc private func start() { if interactive { session.begin() } }
     @objc private func unlockCloud() { if interactive { session.unlockCloud(start:false) } }
     @objc private func stop() { if interactive { session.stop(polished: false) } }
@@ -325,6 +385,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
     }
     @objc private func cancel() { if interactive { session.cancel() } }
     @objc private func copyDraft() { session.copy(original: false) }
+    @objc private func copySaved(_ sender:NSMenuItem) {
+        guard interactive, let id=sender.representedObject as? UUID else { return }
+        session.copy(original:true,saved:id)
+    }
     @objc private func copyOriginal() { session.copy(original: true) }
     @objc private func forget() { guard interactive else { return }; session.draft = nil; session.learning.stop(); session.message = "暂存稿已清除" }
     static func termItem(_ terms:[Term]) -> NSMenuItem? {
@@ -389,9 +453,19 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
                 self?.session.changeListening(enabled) ?? (false,"全局按键未启用")
             }
             pane.changeSpace = { [weak self] enabled in self?.changeSpace(enabled) == true }
+            pane.warmCloud = { [weak self] in self?.session.prewarm() }
             pane.checkClient = { [weak self] route,space,key in
                 guard let self else { throw CancellationError() }
                 return try self.session.sampleClient(route,space,key)
+            }
+            pane.changeVolume = { [weak self] value in
+                guard let self, self.interactive, !self.session.running, !self.phone.active else { return false }
+                self.session.options.cueVolume = value
+                self.session.options.save()
+                if self.session.options.soundsOn {
+                    self.sounds.play(.start,volume:self.session.options.volume,preview:true)
+                }
+                return true
             }
             pane.changeSound = { [weak self] enabled in
                 guard let self, self.interactive, !self.session.running, !self.phone.active else { return false }
@@ -400,7 +474,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
                 if !enabled { self.sounds.stop() }
                 return true
             }
-            pane.apply = { [weak self] options in
+            pane.apply = { [weak self] options,replacingKey in
                 guard let self, self.interactive, !self.session.running, !self.phone.active else { return nil }
                 self.session.checkListener()
                 let previous = self.session.options
@@ -410,8 +484,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
                 next.listen = self.session.options.listen
                 next.spaceEnabled = self.session.options.spaceEnabled
                 next.soundEnabled = self.session.options.soundEnabled
+                next.cueVolume = self.session.options.cueVolume
                 let issue = self.session.listenerIssue
-                self.session.configure(next,persist:true)
+                self.session.configure(next,persist:true,replacingKey:replacingKey)
                 guard self.interactive else { return nil }
                 let connection = self.phone.settingsSaved(from:previous)
                 var saved = self.session.options
@@ -452,7 +527,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
         session.learning.stop()
         if window == nil {
             let w = NSWindow(contentRect: NSMakeRect(0, 0, 380, 200), styleMask: [.titled, .closable], backing: .buffered, defer: false)
-            w.title = name + " · 本机演示"
+            w.title = name
             w.isReleasedWhenClosed = false
             w.isRestorable = false
             w.delegate = self
@@ -510,6 +585,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
                         }
                     }
                 }
+                #if CORE_TESTS
                 if check {
                     try Check.require(!menu.items.contains { $0.title.contains("演示") || $0.title.contains("试听") } &&
                                       menu.items.contains { $0.title == "开始听写" && $0.isEnabled } &&
@@ -519,13 +595,18 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
                                       !interactive && status == nil, "首用菜单与默认隔离")
                     try await Check.all()
                 }
+                #endif
                 var events = 0
                 let input = try Sample.stream(paced: !check) { [weak self] levels in
                     Task { @MainActor in
                         if !check, let self, self.conflict == nil { self.session.hud.volume(levels, now:self.session.now) }
                     }
                 }
+                #if CORE_TESTS
                 let audio = check ? try await Check.capture(input) : input
+                #else
+                let audio = input
+                #endif
                 let text = try await LocalSpeech.recognize(audio) { [self] updated in
                     events += 1
                     if !check, conflict == nil { session.hud.update(updated, now: session.now) }

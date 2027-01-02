@@ -48,7 +48,7 @@ final class Trackpad {
         let focus = FocusTarget.current()
         guard focus?.sensitive != true, focus?.terminal != true else { return false }
         if let (code,flags) = Self.key(action) {
-            guard !pressed, let focus, let range = focus.range(),
+            guard !pressed, let focus, focus.editor, let range = focus.range(),
                   let role = FocusTarget.get(focus.element,kAXRoleAttribute) as? String,
                   [kAXTextAreaRole,kAXTextFieldRole].contains(role),
                   FocusTarget.get(focus.element,kAXFocusedAttribute) as? Bool == true,

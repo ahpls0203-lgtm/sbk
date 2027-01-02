@@ -17,11 +17,15 @@ public interface Link {
         default void failed(String id,String reason){ failed(id); }
         default void imageReady(String id) {}
         default void padDenied() {}
+        default void routeChanged() {}
     }
     void attach(Events events);
     Status status();
     default Engine engine(){return Engine.UNKNOWN;}
     default boolean connectionError(){ return false; }
+    default boolean onlyFinal(){return deferredText();}
+    default boolean deferredText(){return false;}
+    default boolean padAllowed(){ return !voiceOnly(); }
     default boolean voiceOnly(){ return false; }
     boolean start(String id);
     // 唯一允许从音频线程调用的方法。16 kHz、单声道、有符号 PCM16 小端，队列满必须拒绝。

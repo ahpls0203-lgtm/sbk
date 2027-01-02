@@ -9,8 +9,9 @@ struct Options: Codable {
     private var savedAccounts:Set<String>?
     private enum CodingKeys:String,CodingKey {
         case legacyMarker = "hasSavedKey"
-        case onlineRoute, tidyOnStop, spaceEnabled
-        case savedAccounts, cloud, cloudConfirmed, workspace, binding, listen, device, learning, shareHints, terms, usage, localDoubleTap, soundEnabled
+        case rewriteBinding, preciseRewrite
+        case onlineRoute, tidyOnStop, spaceEnabled, polishModel, shareContext
+        case savedAccounts, cloud, cloudConfirmed, workspace, binding, listen, device, learning, shareHints, terms, usage, localDoubleTap, soundEnabled, cueVolume
     }
     var hasSavedKey:Bool {
         get {
@@ -30,19 +31,36 @@ struct Options: Codable {
     var localDoubleTap: Bool?
     var localRefine: Bool { !cloud || localDoubleTap != false }
     var soundEnabled: Bool?
+    var cueVolume:Double?
+    var volume:Double { max(0,min(1,cueVolume ?? 0.8)) }
     var onlineRoute: VoiceRoute?
+    // 新配置的云精修默认 DeepSeek Flash。旧配置缺失此项时沿用原来的 35B，不改变计费选择。
+    var polishModel: PolishModel? = .deepseek
+    var rewriteBinding:Int?
+    var preciseRewrite:Bool?
+    var rewriteKey:Binding? {
+        guard let rewriteBinding, let binding = Binding(rawValue:rewriteBinding), binding != key else { return nil }
+        return binding
+    }
+    var rewriteModel:PolishModel { preciseRewrite == true ? .max : .deepseek }
+    var shareContext: Bool?
     var tidyOnStop: Bool?
     var spaceEnabled: Bool?
     var route:VoiceRoute {
         guard cloud else { return .local }
-        if let onlineRoute, onlineRoute != .local { return onlineRoute }
+        if let onlineRoute { return onlineRoute }
         return .streaming
     }
     var tidy: Bool { !route.onlyFinal && tidyOnStop == true }
-    var space: Bool { spaceEnabled != false }
+    var space: Bool { !route.onlyFinal && spaceEnabled != false }
     var soundsOn: Bool { soundEnabled != false }
     var configured: Bool {
-        hasSavedKey && (workspace.isEmpty ? route != .message && cloudConfirmed == true : Bailian.valid(workspace) && cloudConfirmed != false)
+        hasSavedKey && (workspace.isEmpty ? !route.needsWorkspace && cloudConfirmed == true : Bailian.valid(workspace) && cloudConfirmed != false)
+    }
+    // 只有识别服务或授权边界变化才重新准备连接。整理偏好在下次听写时取值。
+    func sameService(as other:Options) -> Bool {
+        route == other.route && cloud == other.cloud &&
+            (!cloud || workspace == other.workspace && configured == other.configured && hasSavedKey == other.hasSavedKey)
     }
     var needsSetup: Bool { cloud && !configured }
     var workspace = ""
@@ -63,17 +81,110 @@ struct Options: Codable {
         case .local: return "本机中文"
         case .message: return "千问 Message"
         case .omni: return "千问 Omni"
+        case .realtime: return "Omni Realtime"
+        case .paraformer: return "Paraformer v2"
         }
     }
     static func load() -> Options {
         guard let data = UserDefaults.standard.data(forKey: "settings"),
               let options = try? JSONDecoder().decode(Options.self, from: data) else { return Options() }
-        return options
+        var loaded = options
+        if loaded.onlineRoute == .local { loaded.cloud = false; loaded.onlineRoute = nil }
+        if let fields = try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+           let value = fields["polishModel"], PolishModel(rawValue:value as? String ?? "") == nil {
+            // 无法确认旧计费模型时先保留配置，等待用户重新明确选择云精修。
+            loaded.localDoubleTap = true
+        }
+        return loaded
     }
     func save() { UserDefaults.standard.set(try? JSONEncoder().encode(self), forKey: "settings") }
 }
 
-final class Flipped: NSView { override var isFlipped: Bool { true } }
+final class Flipped: NSView {
+    override var isFlipped: Bool { true }
+    func installBackground() {
+        let material = CrystalSurface(frame:bounds)
+        material.autoresizingMask = [.width,.height]
+        addSubview(material,positioned:.below,relativeTo:nil)
+    }
+    func mount(_ control:NSControl,in frame:NSRect) {
+        addSubview(CrystalSurface(frame:frame,control:control))
+    }
+}
+
+// 窗底只透出平静的桌面色。导航和主操作才使用可交互的原生玻璃。
+private final class CrystalSurface:NSView {
+    private let material:NSView
+    private let control:NSControl?
+    private var solidBackground = false
+    init(frame:NSRect,control:NSControl? = nil) {
+        self.control = control
+        if control != nil {
+            let glass = NSGlassEffectView()
+            glass.style = .regular
+            glass.cornerRadius = frame.height/2
+            if control is NSButton { glass.tintColor = .controlAccentColor.withAlphaComponent(0.12) }
+            material = glass
+        } else {
+            let base = NSVisualEffectView()
+            base.material = .underWindowBackground
+            base.blendingMode = .behindWindow
+            base.state = .active
+            base.alphaValue = 0.86
+            material = base
+        }
+        super.init(frame:frame)
+        material.frame = bounds
+        material.autoresizingMask = [.width,.height]
+        addSubview(material)
+        if let button = control as? NSButton {
+            button.isBordered = false
+            button.font = .systemFont(ofSize:13,weight:.semibold)
+            button.contentTintColor = .labelColor
+        }
+        adapt()
+        NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(adapt),
+            name:NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,object:nil)
+    }
+    required init?(coder:NSCoder) { nil }
+    @objc private func adapt() {
+        let workspace = NSWorkspace.shared
+        solidBackground = workspace.accessibilityDisplayShouldReduceTransparency ||
+            workspace.accessibilityDisplayShouldIncreaseContrast
+        material.isHidden = solidBackground
+        if let glass = material as? NSGlassEffectView, let control {
+            if #available(macOS 27, *) { glass.effectIsInteractive = !workspace.accessibilityDisplayShouldReduceMotion }
+            if solidBackground {
+                glass.contentView = nil
+                addSubview(control)
+            } else { glass.contentView = control }
+            control.frame = bounds
+            control.autoresizingMask = [.width,.height]
+        }
+        needsDisplay = true
+    }
+    override func draw(_ dirtyRect:NSRect) {
+        guard solidBackground else { return }
+        guard control != nil else { NSColor.windowBackgroundColor.withAlphaComponent(1).setFill();bounds.fill();return }
+        let r = bounds.height/2
+        let path = NSBezierPath(roundedRect:bounds.insetBy(dx:1,dy:1),xRadius:r,yRadius:r)
+        NSColor.controlBackgroundColor.withAlphaComponent(1).setFill()
+        path.fill()
+        NSColor.labelColor.setStroke()
+        path.stroke()
+    }
+}
+
+extension NSWindow {
+    func fuseTitlebar() {
+        titleVisibility = .hidden
+        titlebarAppearsTransparent = true
+        titlebarSeparatorStyle = .none
+        isOpaque = false
+        backgroundColor = .clear
+        isMovableByWindowBackground = true
+    }
+}
 
 // 只切换设置页的品牌图，应用主图仍由系统从包内读取。
 private final class SettingsIcon: NSImageView {
@@ -100,11 +211,11 @@ private final class SettingsIcon: NSImageView {
 @MainActor
 final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private let preview: Bool
-    let content = Flipped(frame: NSMakeRect(0, 0, 468, 452))
+    let content = Flipped(frame: NSMakeRect(0, 0, 468, 484))
     private var window: NSWindow?
     private let tabs = NSSegmentedControl(labels: ["听写", "百炼", "热词"], trackingMode: .selectOne,
                                           target: nil, action: nil)
-    private let body = Flipped(frame: NSMakeRect(0, 124, 468, 260))
+    private let body = Flipped(frame: NSMakeRect(0, 156, 468, 260))
     private let service = NSPopUpButton()
     private let key = NSPopUpButton()
     private let device = NSPopUpButton()
@@ -113,6 +224,16 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private lazy var listen = NSButton(checkboxWithTitle: "启用全局按键", target: self, action: #selector(toggleListening))
     private let style = NSPopUpButton()
     private let engine = NSPopUpButton()
+    private let context = NSButton(checkboxWithTitle:"允许百炼读取光标前最多 48 字，仅用于本次云听写",target:nil,action:nil)
+    private var candidateModel:PolishModel {
+        switch engine.indexOfSelectedItem {
+        case 1: return .qwen
+        case 2: return .deepseek
+        case 3: return .max
+        case 4: return .flash
+        default: return original.polishModel ?? .qwen
+        }
+    }
     private lazy var space = NSButton(checkboxWithTitle:"录音中按空格整理",target:self,action:#selector(toggleSpace))
     private lazy var advanced = NSButton(checkboxWithTitle:"高级",target:self,action:#selector(tab))
     private var checking:Task<Void,Never>?
@@ -127,6 +248,10 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private var editID = UUID()
     private lazy var tones = NSButton(checkboxWithTitle:"提示音",target:self,action:#selector(toggleSound))
     private let incidents = NSPopUpButton(frame:.zero,pullsDown:true)
+    var changeVolume:((Double) -> Bool)?
+    private lazy var volume = NSSlider(value:0.8,minValue:0,maxValue:1,target:self,action:#selector(slide))
+    private let volumeLabel = NSTextField(labelWithString:"")
+    private let keyBox = NSTextField(labelWithString:"")
     var changeSound: ((Bool) -> Bool)?
     var clearFaults: () -> Void = {}
     private let keyStatus = NSTextField(labelWithString:"")
@@ -142,12 +267,13 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private var original: Options
     private var suspended = false
     var canSave: () -> Bool = { true }
-    var apply: (Options) -> (Options,String)? = { _ in nil }
+    var apply: (Options,Bool) -> (Options,String)? = { _,_ in nil }
     var changeListening: ((Bool) -> (Bool,String))?
     var changeSpace: ((Bool) -> Bool)?
     var revoke: (Term) -> (terms:[Term], removed:Bool) = { _ in ([],false) }
     var access:CloudAccess?
     var unlockCloud: () -> Void = {}
+    var warmCloud: () -> Void = {}
     var secretChanged: () -> Void = {}
     private lazy var unlock = NSButton(title:"重新检查",target:self,action:#selector(unlockTapped))
     var didRemoveSecret: () -> Void = {}
@@ -156,39 +282,45 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         original = options
         self.preview = preview
         super.init()
+        content.installBackground()
         let icon = SettingsIcon(frame: .zero)
         icon.imageScaling = .scaleProportionallyUpOrDown
-        put(icon, in: content, 21, 13, 46, 46)
+        put(icon, in: content, 21, 39, 46, 46)
         let heading = NSTextField(labelWithString: InstanceGate.displayName)
         heading.font = .systemFont(ofSize: 19, weight: .semibold)
-        put(heading, in: content, 74, 23, 151, 30)
+        put(heading, in: content, 74, 49, 151, 30)
         tabs.target = self
         tabs.action = #selector(tab)
-        tabs.segmentStyle = .rounded
+        tabs.segmentStyle = .capsule
+        tabs.controlSize = .large
+        tabs.setAccessibilityLabel("设置分类")
         tabs.selectedSegment = 0
         for i in 0..<3 { tabs.setWidth(65, forSegment: i) }
-        put(tabs, in: content, 230, 20, 216, 34)
-        put(tones,in:content,26,73,94,25)
-        put(monthly,in:content,131,68,148,33)
-        put(incidents,in:content,300,68,146,33)
+        content.mount(tabs,in:NSMakeRect(230,43,216,38))
+        put(tones,in:content,26,105,94,25)
+        put(monthly,in:content,131,100,148,33)
+        put(incidents,in:content,300,100,146,33)
         showFaults([])
         content.addSubview(body)
         let line = NSBox()
         line.boxType = .separator
-        put(line, in: content, 26, 383, 416, 1)
+        put(line, in: content, 26, 415, 416, 1)
         info.textColor = .secondaryLabelColor
         info.font = .systemFont(ofSize: 12)
         info.lineBreakMode = .byWordWrapping
         info.maximumNumberOfLines = 2
-        put(info, in: content, 26, 401, 305, 38)
+        put(info, in: content, 26, 433, 305, 38)
         let done = NSButton(title: "保存设置", target: self, action: #selector(save))
         done.keyEquivalent = "\r"
-        put(done, in: content, 343, 397, 104, 38)
+        content.mount(done,in:NSMakeRect(336,429,110,38))
         service.target = self
         service.action = #selector(serviceChanged)
         service.addItems(withTitles:VoiceRoute.allCases.map(\.title))
         style.addItems(withTitles:["原稿","整理后写入","仅成稿"])
-        engine.addItems(withTitles:["本机整理","千问 Qwen Flash","内置句末整理","整段成稿"])
+        engine.addItems(withTitles:["本机整理"] + PolishModel.allCases.map(\.title) + ["内置句末整理","仅生成一稿"])
+        engine.item(at:1)?.toolTip = "低成本档 · " + PolishModel.qwen.rawValue
+        engine.item(at:2)?.toolTip = "默认云精修 · " + PolishModel.deepseek.rawValue
+        engine.item(at:3)?.toolTip = "高精档 · " + PolishModel.max.rawValue
         engine.target = self
         engine.action = #selector(changedEngine)
         secret.delegate = self
@@ -224,12 +356,16 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         confirmCloud.state = selectedRoute == .local ? .off : .on
         updateLocal()
         switch selectedRoute {
-        case .local: info.stringValue = "保存后用本机中文，全程离线"
+        case .local: info.stringValue = "普通听写离线。主动改写时仅向百炼提交选区和指令文字。"
         case .streaming: info.stringValue = "实时上传音频，可保留原稿。云整理另发文字，可能计费。"
         case .message:
             advanced.state = .on
             info.stringValue = "句末整理，仅返回成稿。请在百炼页填写北京业务空间 ID。"
-        case .omni: info.stringValue = "停录后整段上传，仅成稿。上限约 3 分 54 秒，长话请选 Streaming。"
+        case .omni: info.stringValue = "停录后上传，仅成稿。上限约 3 分 54 秒。"
+        case .realtime:
+            advanced.state = .on
+            info.stringValue = "实时上传，停录后成稿。单次限十分钟，须填北京业务空间 ID。"
+        case .paraformer: info.stringValue = "备用实时原稿。此路线不注入即时热词和短上文。"
         }
     }
     @objc private func cloudChanged() {
@@ -239,8 +375,28 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         tab()
     }
     private func updatePlaceholder() {
-        secret.placeholderString = original.hasSavedKey ? "本版曾保存 · 留空不更换" : "粘贴或导入百炼 API Key"
+        secret.placeholderString = "粘贴 API Key"
+        reflectKey()
         reflectAccess()
+    }
+    private func reflectKey(failed:Bool = false) {
+        let pending = !secret.stringValue.isEmpty
+        let state:(String,NSColor,String)
+        if failed { state = ("!",.systemRed,"密钥保存失败") }
+        else if pending { state = ("…",.systemOrange,"密钥待保存") }
+        else if original.hasSavedKey { state = ("✓",.systemGreen,"密钥已保存") }
+        else { state = ("×",.secondaryLabelColor,"密钥未保存") }
+        keyBox.font = .systemFont(ofSize:17,weight:.semibold)
+        keyBox.alignment = .center
+        keyBox.stringValue = state.0
+        keyBox.textColor = state.1
+        keyBox.wantsLayer = true
+        keyBox.layer?.cornerRadius = 6
+        keyBox.layer?.backgroundColor = state.1.withAlphaComponent(0.13).cgColor
+        keyBox.layer?.borderWidth = 1
+        keyBox.layer?.borderColor = state.1.withAlphaComponent(0.38).cgColor
+        keyBox.toolTip = state.2
+        keyBox.setAccessibilityLabel(state.2)
     }
     private func noteSpace() {
         let hint = NSTextField(labelWithString:workspace.stringValue.isEmpty ? "北京默认域名 · 业务空间可选" : "沿用已填的北京业务空间")
@@ -248,8 +404,8 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         hint.font = .systemFont(ofSize:12)
         put(hint,in:body,119,74,318,20)
     }
-    static func checkStamp(route:VoiceRoute,speech:Bool,time:String) -> String {
-        (speech ? route.rawValue.capitalized : "Qwen Flash") + " · " + time
+    static func checkStamp(route:VoiceRoute,speech:Bool,time:String,model:PolishModel = .qwen) -> String {
+        (speech ? route.rawValue.capitalized : model.title) + " · " + time
     }
     private func showCheck(_ label:NSTextField, _ message:String, ok:Bool) {
         let line = NSMutableAttributedString(string:"● " + message,attributes:[
@@ -267,8 +423,8 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let model = selectedRoute == .local ? "本机中文" : selectedRoute.rawValue.capitalized
         speechStatus.stringValue = "○ " + model + (selectedRoute == .local ? " · 离线" : " · 未检测")
         speechStatus.toolTip = selectedRoute.model
-        polishStatus.toolTip = "qwen-flash"
-        polishStatus.stringValue = "○ Qwen Flash · 未检测"
+        polishStatus.toolTip = candidateModel.rawValue
+        polishStatus.stringValue = "○ " + candidateModel.title + " · 未检测"
         for label in [speechStatus,polishStatus] { label.textColor = .secondaryLabelColor }
     }
     private func changedCandidate() {
@@ -276,7 +432,7 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         failedCandidate.removeAll()
         resetChecks()
     }
-    func controlTextDidChange(_ obj:Notification) { changedCandidate() }
+    func controlTextDidChange(_ obj:Notification) { changedCandidate(); reflectKey() }
     @objc private func checkService(_ sender:NSButton) {
         guard !preview, isVisible, canSave(), let checkClient, let access, checking == nil else { return }
         let index = sender.tag
@@ -285,7 +441,7 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let route = selectedRoute
         let host = workspace.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
         let speech = sender.tag == 0
-        let saved = host == original.workspace && secret.stringValue.isEmpty && route == original.route
+        let saved = host == original.workspace && secret.stringValue.isEmpty && route == original.route && (speech || candidateModel == (original.polishModel ?? .qwen))
         let generation = access.generation
         checkedGeneration = generation
         let revision = editID
@@ -296,13 +452,14 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         guard !secret.stringValue.isEmpty || access.ready else {
             showCheck(status,"请导入密钥或重新检查已存密钥",ok:false); return
         }
-        guard host.isEmpty ? route != .message : Bailian.valid(host) else {
+        guard host.isEmpty ? !route.needsWorkspace : Bailian.valid(host) else {
             showCheck(status,"请在高级中填写北京业务空间 ID",ok:false); return
         }
-        let client:Bailian
+        var client:Bailian
         do {
             let candidate = secret.stringValue.isEmpty ? nil : try KeyInput.single(secret.stringValue)
             client = try checkClient(route,host,candidate)
+            client.polishModel = candidateModel
         } catch {
             showCheck(status,"请检查密钥格式或解锁状态",ok:false); return
         }
@@ -317,20 +474,21 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 guard access.generation == generation, canSave() else { throw CancellationError() }
                 try await client.checkSample(speech:speech)
                 let when = Date().formatted(date:.omitted,time:.shortened)
-                message = Self.checkStamp(route:route,speech:speech,time:when)
+                message = Self.checkStamp(route:route,speech:speech,time:when,model:client.polishModel)
                 ok = true
             } catch {
                 if let issue = error as? PolishFailure {
                     switch issue {
                     case .quota: message = "请检查云整理额度或账户余额"
-                    case .access: message = "请检查密钥或 Qwen Flash 权限"
+                    case .access: message = "请检查密钥或整理模型权限"
                     case .limited: message = "请求过于频繁，请稍后重试"
-                    case .protection: message = "整理结果偏离样句，请重新检测"
+                    case .protection, .meaning: message = "整理结果偏离样句，请重新检测"
                     default: message = "请检查网络和云整理模型权限"
                     }
                 } else if let issue = (error as? Notice)?.issue {
                     switch issue {
                     case .access: message = "请检查密钥或识别模型权限"
+                    case .model: message = "当前业务空间找不到该模型，请核对北京区模型开通状态"
                     case .quota: message = "请检查识别额度或账户余额"
                     case .limited: message = "请求过于频繁，请稍后重试"
                     case .incomplete: message = "内置句核对未通过，请重新检测"
@@ -375,7 +533,7 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         selectRoute(options.route)
         changedCandidate()
         updateUsage(options.usage)
-        advanced.state = options.route == .message ? .on : .off
+        advanced.state = options.route.needsWorkspace ? .on : .off
         space.state = options.space ? .on : .off
         key.selectItem(withTitle: options.key.label)
         loadDevices(options.device)
@@ -384,12 +542,15 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         if tabs.selectedSegment == 1 { tab() }
         confirmCloud.state = options.cloud && options.configured ? .on : .off
         secret.stringValue = ""
+        reflectKey()
         listen.state = options.listen ? .on : .off
         tones.state = options.soundsOn ? .on : .off
+        showVolume()
         updateLocal()
         learn.state = options.learning ? .on : .off
+        context.state = options.shareContext == true ? .on : .off
         share.state = options.shareHints ? .on : .off
-        info.stringValue = options.needsSetup ? "请在百炼页导入本版密钥并启用，或选择本机中文" :
+        info.stringValue = options.needsSetup ? "选本机中文，或到百炼页保存密钥" :
             options.cloud && access?.ready != true ? (access?.issue ?? "正在准备千问") : "应用内稿件仅保留到退出"
         tab()
     }
@@ -483,6 +644,17 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             keyHint.stringValue = "轻按开录，再按" + end + "。 " + shortcut + "，Esc 取消。"
         }
     }
+    private func showVolume() {
+        volume.doubleValue = original.volume
+        volume.isEnabled = original.soundsOn
+        volumeLabel.stringValue = "提示音音量  " + String(Int((original.volume*100).rounded())) + "%"
+    }
+    @objc private func slide() {
+        if !preview, canSave(), changeVolume?(volume.doubleValue) == true {
+            original.cueVolume = volume.doubleValue
+        }
+        showVolume()
+    }
     @objc private func toggleSound() {
         let selected = tones.state == .on
         guard canSave(), changeSound?(selected) == true else {
@@ -491,6 +663,7 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             return
         }
         original.soundEnabled = selected
+        showVolume()
         info.stringValue = selected ? "提示音已开启 · 跟随系统输出" : "提示音已关闭"
     }
     func showFaults(_ items:[FaultStamp]) {
@@ -512,14 +685,21 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         style.selectItem(at:route.onlyFinal ? 2 : original.tidyOnStop == true ? 1 : 0)
         style.item(at:2)?.isHidden = !route.onlyFinal
         style.isEnabled = !route.onlyFinal
-        engine.selectItem(at:route == .message ? 2 : route == .omni ? 3 :
-                          route == .local || original.localDoubleTap != false ? 0 : 1)
-        engine.item(at:2)?.isHidden = route != .message
-        engine.item(at:3)?.isHidden = route != .omni
-        engine.isEnabled = route == .streaming
+        let modelIndex = (PolishModel.allCases.firstIndex(of:original.polishModel ?? .qwen) ?? 0) + 1
+        engine.selectItem(at:route == .message ? 5 : route.deferredText ? 6 :
+                          route == .local || original.localDoubleTap != false ? 0 : modelIndex)
+        engine.item(at:4)?.isHidden = original.polishModel != .flash
+        engine.item(at:5)?.isHidden = route != .message
+        engine.item(at:6)?.isHidden = !route.deferredText
+        engine.isEnabled = !route.onlyFinal && route != .local
+        space.isEnabled = !route.onlyFinal
+        space.state = !route.onlyFinal && original.spaceEnabled != false ? .on : .off
+        resetChecks()
     }
     @objc private func changedEngine() {
-        info.stringValue = engine.indexOfSelectedItem == 1 ? "云端整理额外上传文字，可能计费。保存后生效。" : "本机整理不再上传文字，保存后生效。"
+        editID = UUID()
+        resetChecks()
+        info.stringValue = engine.indexOfSelectedItem > 0 ? "云整理会另发原稿文字，可能计费。保存后生效。" : "本机整理不再上传文字，保存后生效。"
     }
     @objc private func toggleSpace() {
         let on = space.state == .on
@@ -564,9 +744,10 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     func windowWillClose(_ notification: Notification) { resetChecks(); secret.stringValue = ""; suspended = false }
     func show(_ options: Options) {
         if window == nil {
-            let panel = NSWindow(contentRect: content.bounds, styleMask: [.titled, .closable],
+            let panel = NSWindow(contentRect: content.bounds, styleMask: [.titled, .closable, .fullSizeContentView],
                                  backing: .buffered, defer: false)
-            panel.title = InstanceGate.displayName + " 设置"
+            panel.fuseTitlebar()
+            panel.title = InstanceGate.displayName
             panel.delegate = self
             panel.contentView = content
             panel.isReleasedWhenClosed = false
@@ -579,6 +760,13 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         NSApp.activate()
     }
     var isVisible: Bool { window?.isVisible == true }
+    func previewCloudTab() throws {
+        guard preview, tabs.isDescendant(of: content) else { throw Notice("缺少设置分段栏") }
+        tabs.selectedSegment = 1
+        guard tabs.sendAction(tabs.action,to:tabs.target), secret.isDescendant(of: body) else {
+            throw Notice("无法切换百炼页")
+        }
+    }
     @objc private func tab() {
         body.subviews.forEach { $0.removeFromSuperview() }
         switch tabs.selectedSegment {
@@ -593,7 +781,12 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             put(key,in:body,22,102,135,30)
             put(listen,in:body,165,105,125,23)
             put(space,in:body,296,105,150,23)
-            note("开关立即生效，其他选项请点「保存设置」。空格整理需辅助功能。",137,height:20)
+            volume.isContinuous = false
+            volume.setAccessibilityLabel("提示音音量")
+            volume.toolTip = "松开试听，立即保存"
+            volumeLabel.font = .monospacedDigitSystemFont(ofSize:12,weight:.medium)
+            put(volumeLabel,in:body,26,137,118,22)
+            put(volume,in:body,150,133,292,26)
             let divider = NSBox()
             divider.boxType = .separator
             put(divider,in:body,26,163,416,1)
@@ -618,6 +811,10 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             put(keyHint,in:body,26,233,415,20)
         case 1:
             row("API Key",secret,0)
+            secret.frame.size.width = 288
+            secret.setAccessibilityLabel("API Key")
+            put(keyBox,in:body,417,1,27,27)
+            reflectKey()
             put(NSButton(title:"导入密钥…",target:self,action:#selector(importKey)),in:body,114,34,110,34)
             if original.hasSavedKey {
                 put(unlock,in:body,224,34,110,34)
@@ -627,15 +824,15 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             }
             put(advanced,in:body,26,70,78,25)
             if advanced.state == .on {
-                workspace.placeholderString = "北京业务空间 ID · Message 必填"
+                workspace.placeholderString = "北京业务空间 ID · Message / Realtime 必填"
                 put(workspace,in:body,119,68,326,29)
             } else {
                 noteSpace()
             }
             put(confirmCloud,in:body,26,101,418,23)
-            note("可先检测再保存。仅发送内置样句，可能计费，不读取麦克风或稿件。",130,height:24)
+            note("检测可选，仅发送样句，可能计费。保存不调用模型。",130,height:24)
             for (i,status) in [speechStatus,polishStatus].enumerated() {
-                let button = NSButton(title:i == 0 ? "检测识别" : "检测云整理",target:self,action:#selector(checkService(_:)))
+                let button = NSButton(title:i == 0 ? "检测识别" : "检测润色",target:self,action:#selector(checkService(_:)))
                 button.tag = i
                 let y = CGFloat(157 + i*38)
                 put(button,in:body,21,y,120,34)
@@ -644,13 +841,14 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 status.lineBreakMode = .byWordWrapping
                 put(status,in:body,151,y+9,294,24)
             }
-            note(selectedRoute == .omni ? "整段上限约 3 分 54 秒，长话建议使用 Streaming。" :
-                 "密钥仅存入本版钥匙串。不会自动切换识别路线。",235,height:22)
+            note(selectedRoute == .realtime ? "实时成稿仅一稿，单次十分钟，结束后生成文字。" : selectedRoute == .omni ? "整段上限约 3 分 54 秒，长话建议使用 Streaming。" :
+                 "密钥存入钥匙串，留空保留原密钥。",235,height:22)
             reflectAccess()
         default:
             put(learn, in: body, 26, 1, 420, 23)
             put(share, in: body, 26, 34, 420, 23)
-            note("仅在写入核验后观察本次短稿的局部改字，最多 25 秒，离焦即停。三个独立稿件同向纠正才生效，反向纠正即撤销。", 75, height: 53)
+            put(context,in:body,26,62,420,23)
+            note("仅在写入核验后观察本次短稿的局部改字，最多 25 秒，离焦即停。三个独立稿件同向纠正才生效，反向纠正即撤销。", 88, height: 50)
             let previous = words.selectedItem?.representedObject as? Term
             words.removeAllItems()
             if original.terms.isEmpty { words.addItem(withTitle: "暂无记录") }
@@ -684,6 +882,7 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 guard self.canSave() else { return }
                 self.changedCandidate()
                 self.secret.stringValue = value
+                self.reflectKey()
                 self.info.stringValue = "已填入，尚未保存。请点「保存设置」"
             } catch {
                 self.info.stringValue = (error as? Notice)?.message ?? "导入失败，请检查格式"
@@ -693,6 +892,9 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     @objc private func save() {
         guard !preview, canSave() else { info.stringValue = "请先结束听写或关闭演示"; return }
         guard checking == nil else { info.stringValue = "正在检测，请等待本次结果"; return }
+        let replacing = !secret.stringValue.isEmpty
+        var complete = false
+        defer { if replacing && !complete { reflectKey(failed:true) } }
         let savedChecks = checkedGeneration == access?.generation ? passed : [:]
         let noCloudPolish = selectedRoute.onlyFinal || engine.indexOfSelectedItem == 0 ||
             (style.indexOfSelectedItem == 0 && space.state == .off)
@@ -709,22 +911,28 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         next.cloud = selectedRoute != .local
         if next.cloud { next.onlineRoute = selectedRoute }
         if !selectedRoute.onlyFinal { next.tidyOnStop = style.indexOfSelectedItem == 1 }
-        if selectedRoute == .streaming { next.localDoubleTap = engine.indexOfSelectedItem == 0 }
-        next.cloudConfirmed = next.cloud && confirmCloud.state == .on
+        if !selectedRoute.onlyFinal && selectedRoute != .local {
+            next.localDoubleTap = engine.indexOfSelectedItem == 0
+            next.polishModel = candidateModel
+        }
+        next.shareContext = context.state == .on
+        if original.cloud || next.cloud { next.cloudConfirmed = next.cloud && confirmCloud.state == .on }
         next.binding = Binding.allCases[key.indexOfSelectedItem].rawValue
+        if next.binding == next.rewriteBinding { next.rewriteBinding = nil }
         next.device = devices[device.indexOfSelectedItem]
         next.learning = learn.state == .on
         next.shareHints = share.state == .on
         next.workspace = workspace.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard next.workspace.isEmpty || Bailian.valid(next.workspace) else { info.stringValue = "只需填写北京地域业务空间 ID"; return }
-        if next.route == .message && next.workspace.isEmpty {
+        if next.route.needsWorkspace && next.workspace.isEmpty {
             advanced.state = .on
             tabs.selectedSegment = 1
             tab()
-            info.stringValue = "Message 需要北京业务空间 ID，尚未保存。"
+            info.stringValue = "所选路线需要北京业务空间 ID，尚未保存。"
             return
         }
         var verified:String?
+        var applied:(Options,String)?
         if !secret.stringValue.isEmpty {
             guard let access else { return }
             do {
@@ -732,18 +940,22 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 // 配对授权可能长时间占用钥匙串。主线程不能等待，也不应先清除当前可用状态。
                 guard VaultLane.lock.try() else { info.stringValue="钥匙串正在使用，请稍后保存"; return }
                 defer { VaultLane.lock.unlock() }
+                let generation = access.generation
+                next.hasSavedKey = true
+                try KeyStore.store(key) {
+                    guard canSave(), access.generation == generation else { return false }
+                    applied = apply(next,true)
+                    return applied != nil
+                }
                 access.invalidate()
                 secretChanged()
-                let generation = access.generation
-                try KeyStore.store(key)
                 secret.stringValue = ""
-                guard canSave(), access.generation == generation else { throw Notice("授权已失效，请重新保存") }
                 verified = key
-                next.hasSavedKey = true
             }
             catch { info.stringValue = (error as? Notice)?.message ?? "密钥保存失败"; return }
         }
-        guard let (saved,note) = apply(next) else { info.stringValue = "当前无法保存，请先结束听写"; return }
+        guard let (saved,note) = replacing ? applied : apply(next,false) else { info.stringValue = "当前无法保存，请先结束听写"; return }
+        complete = true
         original = saved
         updateUsage(saved.usage)
         loadDevices(saved.device)
@@ -751,8 +963,10 @@ final class SettingsPane: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         if let verified, saved.cloud, saved.configured {
             access?.useVerified(verified)
             secretChanged()
+            warmCloud()
         }
         updatePlaceholder()
+        if tabs.selectedSegment == 1 { tab() }
         reflectListening(saved.listen,note:note)
         if !savedChecks.isEmpty, revision == editID, access?.ready == true, saved.cloud,
            saved.configured, saved.route == selectedRoute, saved.workspace == next.workspace {

@@ -35,7 +35,7 @@ final class PhoneKeys implements Direct.Identity {
     }
     public synchronized void forget(){
         try { store().deleteEntry(ALIAS); }
-        catch(GeneralSecurityException ex){ throw new IllegalStateException("移除手机身份失败"); }
-        prefs.edit().remove("peer").remove("relay").apply();
+        catch(GeneralSecurityException | RuntimeException ex){ throw new IllegalStateException("未能确认密钥已删除",ex); }
+        finally { prefs.edit().remove("peer").remove("relay").apply(); }
     }
 }

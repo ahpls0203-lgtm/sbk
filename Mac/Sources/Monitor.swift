@@ -1,11 +1,13 @@
 import AppKit
 import Carbon
 
-enum Signal: Equatable { case down, up, chord, escape, interrupted, space }
+enum Signal: Equatable { case down, up, rewrite, chord, escape, interrupted, space }
 
 @MainActor
 final class Monitor {
     var key = Binding.rightOption
+    var rewriteKey:Binding? { didSet { rewriteDown = nil } }
+    private var rewriteDown:UInt64?
     var deliver: (Signal) -> Void = { _ in }
     var canTakeSpace: () -> Bool = { false }
     private var takingSpace = false
@@ -30,6 +32,7 @@ final class Monitor {
         if let port { CFMachPortInvalidate(port) }
         takingSpace = false
         filtering = false
+        rewriteDown = nil
         pressed = 0
         lastDown = 0
         needsSync = true
@@ -79,6 +82,9 @@ final class Monitor {
     }
     @discardableResult
     func consume(_ type: CGEventType, _ event: CGEvent, filter:Bool = true, held: (() -> Bool)? = nil) -> Bool {
+        if type != .flagsChanged || event.getIntegerValueField(.keyboardEventKeycode) != Int64(rewriteKey?.rawValue ?? -1) {
+            rewriteDown = nil
+        }
         if type == .keyDown || type == .keyUp {
             let space = event.getIntegerValueField(.keyboardEventKeycode) == kVK_Space
             if space && !filter { takingSpace = false }
@@ -123,6 +129,22 @@ final class Monitor {
         }
         let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
         if type == .keyDown && code == kVK_Escape { deliver(.escape); return }
+        // 只承认独立、短按且完整的按下/抬起。组合输入或按键重配都会取消候选。
+        if type == .flagsChanged, let rewriteKey, rewriteKey != key, code == rewriteKey.rawValue {
+            let flags = event.flags.rawValue
+            let began = rewriteDown
+            rewriteDown = nil
+            deliver(.chord)
+            guard flags & 0x207f & ~rewriteKey.deviceFlag == 0, !event.flags.contains(.maskSecondaryFn),
+                  !(held?() ?? (pressed != 0)) else { return }
+            if flags & rewriteKey.deviceFlag != 0 {
+                if began == nil { rewriteDown = event.timestamp }
+            } else if let began, event.timestamp >= began,
+                      Double(event.timestamp - began) < Gesture.holdLimit * 1e9 {
+                deliver(.rewrite)
+            }
+            return
+        }
         guard type == .flagsChanged, code == key.rawValue else { deliver(.chord); return }
         // 按单侧设备位判定方向，漏事件不会把下一次松开误当成按下。
         let flags = event.flags.rawValue

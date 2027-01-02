@@ -5,7 +5,10 @@ Scripts/test.sh "$@"
 stage=$(mktemp -d "$PWD/.build/package.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 Scripts/install.sh "$stage/独立试用"
-glass=$(plutil -extract VoicePenGlassMode raw "$stage/独立试用/言漾 VoxRipple.app/Contents/Info.plist")
+mkdir "$stage/独立试用/许可"
+cp ../LICENSE "$stage/独立试用/许可/LICENSE"
+cmp ../LICENSE "$stage/独立试用/言漾.app/Contents/Resources/LICENSE"
+glass=$(plutil -extract VoicePenGlassMode raw "$stage/独立试用/言漾.app/Contents/Info.plist")
 {
     if [[ "$glass" == PUBLIC_GLASS ]]; then
         echo "纯公开回退版 · 悬浮窗使用系统公开接口，非激活时折射可能减弱。"
@@ -23,21 +26,23 @@ from pathlib import Path
 
 stage = Path(sys.argv[1])
 root = stage / "独立试用"
-archive = stage / "言漾 VoxRipple-Mac.zip"
+archive = stage / "言漾-Mac.zip"
 with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as z:
     for path in sorted(root.rglob("*")):
+        # 以中文目录收纳外层许可，所有归档项继续强制 UTF-8 标志。
         z.write(path, path.relative_to(root))
 with zipfile.ZipFile(archive) as z:
     assert z.testzip() is None
+    assert z.read("许可/LICENSE")==z.read("言漾.app/Contents/Resources/LICENSE")==Path("../LICENSE").read_bytes()
     assert "试用说明.txt" in z.namelist()
-    assert z.getinfo("言漾 VoxRipple.app/Contents/MacOS/VoicePen").external_attr >> 16 & 0o111
+    assert z.getinfo("言漾.app/Contents/MacOS/VoicePen").external_attr >> 16 & 0o111
     assert all(i.flag_bits & 0x800 for i in z.infolist())
 PY
-ditto -x -k "$stage/言漾 VoxRipple-Mac.zip" "$stage/解包核验"
-app="$stage/解包核验/言漾 VoxRipple.app"
+ditto -x -k "$stage/言漾-Mac.zip" "$stage/解包核验"
+app="$stage/解包核验/言漾.app"
 codesign --verify --strict --verbose "$app"
 diff -qr "$stage/独立试用" "$stage/解包核验"
 Scripts/isolated.sh "$app" --check
-mv "$stage/言漾 VoxRipple-Mac.zip" dist/
-(cd dist && shasum -a 256 "言漾 VoxRipple-Mac.zip" "言漾 VoxRipple.app/Contents/MacOS/VoicePen" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+mv "$stage/言漾-Mac.zip" dist/
+(cd dist && shasum -a 256 "言漾-Mac.zip" "言漾.app/Contents/MacOS/VoicePen" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
 echo "PASS 脱离仓库独立解包、签名、内容逐字节与短句读回"

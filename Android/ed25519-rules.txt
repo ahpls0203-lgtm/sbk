@@ -1,0 +1,6 @@
+# 只保留站点清单验证所需的轻量 API。无需注册 Provider。
+-dontobfuscate
+-keep class org.bouncycastle.math.ec.rfc8032.Ed25519 {
+    public static boolean validatePublicKeyFull(byte[],int);
+    public static boolean verify(byte[],int,byte[],int,byte[],int,int);
+}

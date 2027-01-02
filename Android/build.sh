@@ -13,7 +13,10 @@ stage=$(mktemp -d "$PWD/.build/compile.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 export TMPDIR="$stage" ANDROID_USER_HOME="$stage/preferences"
 mkdir -p "$stage"/{classes,gen,dex}
+./ed25519.sh "$stage/verify.jar"
 cp -R assets "$stage/assets"
+cp "$root/LICENSE" "$stage/assets/LICENSE.txt"
+cp "$root/Mac/ThirdPartyNotices.txt" "$stage/assets/ThirdPartyNotices.txt"
 python3 "$root/Remote/embed.py" "$stage/assets"
 python3 "$root/Mac/Scripts/Tones.py" "$stage/assets/Tones"
 # 保留五档浅深图标的原始 PNG，打包后仍可与定稿逐字节比对。
@@ -21,10 +24,10 @@ python3 "$root/Mac/Scripts/Tones.py" "$stage/assets/Tones"
 "$tools/aapt2" link -A "$stage/assets" -0 wav --manifest AndroidManifest.xml -I "$platform" -o "$stage/base.apk" \
     --java "$stage/gen" --min-sdk-version 31 --target-sdk-version 36 "$stage/resources.zip"
 find src "$stage/gen" -name '*.java' -print > "$stage/source-list"
-javac -encoding UTF-8 --release 8 -Xlint:all,-options,-deprecation -Werror -classpath "$platform:$scanner" \
+javac -encoding UTF-8 --release 8 -Xlint:all,-options,-deprecation -Werror -classpath "$platform:$scanner:$stage/verify.jar" \
     -d "$stage/classes" @"$stage/source-list"
 jar cf "$stage/mobile.jar" -C "$stage/classes" .
-"$tools/d8" --min-api 31 --release --lib "$platform" --output "$stage/dex" "$stage/mobile.jar" "$scanner"
+"$tools/d8" --min-api 31 --release --lib "$platform" --output "$stage/dex" "$stage/mobile.jar" "$scanner" "$stage/verify.jar"
 (cd "$stage/dex" && /usr/bin/zip -q -0 "$stage/base.apk" classes.dex)
 "$tools/zipalign" -f 4 "$stage/base.apk" "$stage/aligned.apk"
 private="$root/.private"
@@ -48,6 +51,6 @@ fi
     --v4-signing-enabled false --out "$stage/voicepen.apk" "$stage/aligned.apk"
 "$tools/apksigner" verify --verbose "$stage/voicepen.apk"
 "$tools/zipalign" -c 4 "$stage/voicepen.apk"
-mv "$stage/voicepen.apk" "dist/言漾 VoxRipple.apk"
-(cd dist && shasum -a 256 "言漾 VoxRipple.apk" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
-echo "$PWD/dist/言漾 VoxRipple.apk"
+mv "$stage/voicepen.apk" "dist/言漾.apk"
+(cd dist && shasum -a 256 "言漾.apk" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+echo "$PWD/dist/言漾.apk"

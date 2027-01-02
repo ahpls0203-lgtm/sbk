@@ -82,6 +82,10 @@ enum Preview {
             try render(canvas, to: root.appendingPathComponent(name + ".png"))
             try render(canvas, to: root.appendingPathComponent(name + "-深色.png"),dark:true)
         }
+        capsule.rewriteLabel = "改写选中 · 128字"
+        capsule.refresh(flow:recording,elapsed:now,now:now,message:nil,verified:false)
+        try render(canvas,to:root.appendingPathComponent("改写选中.png"))
+        capsule.rewriteLabel = nil
         recording.settle()
         for (name, result) in [("已复制",Outcome.copied),("待核对",.uncertain),("待核对已备板",.uncertainCopied),("仅暂存",.stored),
                                ("待核对保留新复制",.uncertainNewerCopy),("敏感输入",.protected),("保留新复制",.newerCopy),("已核验",.verified)] {
@@ -95,14 +99,17 @@ enum Preview {
             try render(canvas,to:root.appendingPathComponent(name + ".png"))
             try render(canvas,to:root.appendingPathComponent(name + "-深色.png"),dark:true)
         }
+        let phone = PhonePane(Session())
+        try render(phone.previewPad(),to:root.appendingPathComponent("跨网触控板.png"))
         for dark in [false, true] {
             let pane = SettingsPane(Options(), preview: true)
             try render(pane.content, to: root.appendingPathComponent(dark ? "设置-深色.png" : "设置.png"), dark: dark)
-            guard let tabs = pane.content.subviews.compactMap({ $0 as? NSSegmentedControl }).first else {
-                throw Notice("无法切换百炼页")
-            }
-            tabs.selectedSegment = 1
-            tabs.sendAction(tabs.action,to:tabs.target)
+            try pane.previewCloudTab()
+            var stored = Options()
+            stored.hasSavedKey = true
+            let saved = SettingsPane(stored, preview:true)
+            try saved.previewCloudTab()
+            try render(saved.content,to:root.appendingPathComponent(dark ? "密钥已存-深色.png" : "密钥已存.png"),dark:dark)
             try render(pane.content,to:root.appendingPathComponent(dark ? "百炼-深色.png" : "百炼.png"),dark:dark)
         }
         print("preview=\(root.path)")

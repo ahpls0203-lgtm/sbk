@@ -3,7 +3,10 @@ package local.sbk.mobile;
 import java.util.*;
 
 final class PhoneChecks implements Phone.UI, Capture, Link {
-    final Phone phone=new Phone(this,this,this);
+    long now=100;
+    boolean finalOnly;
+    public boolean onlyFinal(){ return finalOnly; }
+    final Phone phone=new Phone(this,this,this,new Phone.DraftStore(),()->now);
     final List<Action> actions=new ArrayList<>();
     final List<Phone.Cue> feedback=new ArrayList<>();
     Engine service=Engine.LOCAL;
@@ -12,7 +15,8 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
     public void feedback(Phone.Cue cue){feedback.add(cue);}
     Status state=Status.UNPAIRED;
     int starts, deliveries, polishes, pairing, finishes;
-    boolean active,visible,remote;
+    boolean active,visible,remote,padGranted;
+    public boolean padAllowed(){ return !remote || padGranted; }
     public boolean voiceOnly(){ return remote; }
     int images,commits;
     public boolean imageAllowed(){return visible;}
@@ -57,7 +61,9 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
         phone.sideTap();
         String id=phone.pending;
         Listener stale=stream;
-        phone.sideTap();
+        now+=279;phone.sideTap();
+        check(active && phone.mode==Phone.Mode.RECORDING && phone.pending.equals(id),"首帧前防误触");
+        now++;phone.sideTap();
         stale.level(.7f);
         phone.transcript(id,1,"迟到",true);
         check(!active && finishes==0 && deliveries==0 && phone.mode==Phone.Mode.IDLE,"首帧前可取消");
@@ -262,6 +268,11 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
         remote=true;
         check(!phone.pointer(Action.MOVE,1,1),"远程禁触控");phone.clipboard("远程不提交");
         check(phone.mode==Phone.Mode.IDLE && phone.beginImage()==null && deliveries==4,"跨网只开放听写");
+        padGranted=true;
+        check(phone.canPoint() && phone.pointer(Action.DOWN,0,0),"跨网本次授权允许拖动");
+        padGranted=false;
+        phone.routeChanged();
+        check(!phone.canPoint() && actions.get(actions.size()-1)==Action.RELEASE_ALL,"撤权停控并释放");
         remote=false;
         String photo=phone.beginImage();
         phone.background();phone.image(photo,new byte[]{1});
@@ -388,5 +399,25 @@ final class PhoneChecks implements Phone.UI, Capture, Link {
         check(phone.review.uncertain && feedback.get(feedback.size()-1)==Phone.Cue.CHECK,"矛盾的保稿标记不能否定已发出的请求");
         phone.close();
     }
-    public static void main(String[] args){ new PhoneChecks().phoneOnly(); new PhoneChecks().history(); new PhoneChecks().floating(); new PhoneChecks().receiptCues(); new PhoneChecks().remoteDrafts(); new PhoneChecks().run(); }
+    void rebuild(){
+        state=Status.READY;finalOnly=true;
+        Phone.DraftStore store=new Phone.DraftStore();
+        Phone old=new Phone(this,this,this,store);
+        old.attach();
+        for(int i=0;i<11;i++){
+            old.record();old.end(Phone.End.POLISH);
+            old.transcript(old.pending,1,"单稿"+i,true);
+            check(old.mode==Phone.Mode.EDITING && !old.canRestoreRaw() && polishes==0,"仅成稿不预览润色");
+            old.edit("编辑"+i);
+            if(i<10) old.cancel();
+        }
+        old.close();
+        Phone next=new Phone(this,this,this,store);
+        next.attach();
+        check(next.draftCount()==10 && next.recovery.equals("编辑10") && deliveries==0,"重建保留十稿，不自动发送");
+        next.recover(9);
+        check(next.text.equals("编辑1"),"仅淘汰最旧一条");
+        next.close();
+    }
+    public static void main(String[] args){ new PhoneChecks().rebuild(); new PhoneChecks().phoneOnly(); new PhoneChecks().history(); new PhoneChecks().floating(); new PhoneChecks().receiptCues(); new PhoneChecks().remoteDrafts(); new PhoneChecks().run(); }
 }

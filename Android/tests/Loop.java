@@ -105,6 +105,21 @@ final class Loop implements Direct.Identity,Link.Events {
             link.connect(invite);
             expect("ready");
             check(in.readLine().equals("READY") && saved().split(":").length==4);
+            check(!link.pairingInProgress());
+            check(!link.deferredText());
+            for(boolean expected:new boolean[]{true,false}){
+                command.println(expected?"DEFER":"STREAM");
+                long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(6);
+                while(link.deferredText()!=expected && System.nanoTime()<end) Thread.sleep(30);
+                check(link.deferredText()==expected);
+            }
+            for(boolean message:new boolean[]{true,false}){
+                command.println(message?"MESSAGE":"STREAM");
+                long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(6);
+                while(link.onlyFinal()!=message && System.nanoTime()<end) Thread.sleep(30);
+                check(link.onlyFinal()==message && !link.deferredText());
+            }
+            System.out.println("PASS 配对后心跳切换停录成稿和实时返字，原连接保持");
             System.out.println("PASS Java ↔ Swift TLS 1.3，错误证书固定值、错误邀请拒绝，正确邀请与临时身份已配对");
             String job=id();
             check(link.start(job));
@@ -115,12 +130,17 @@ final class Loop implements Direct.Identity,Link.Events {
             check(link.finish(job));
             expect("final");
             check(finalText.contains("星期三") && finalText.contains("公园") && finalText.contains("散步") && updates>0);
+            command.println("DRAFT");check("DRAFT".equals(in.readLine()));
             check(link.polish(id(),finalText));
             expect("preview");
             check(!preview.contains(" ，") && preview.contains("公园"));
+            command.println("BUSY");check("BUSY".equals(in.readLine()));
+            check(link.beginEditing(id()));
             check(link.send(id(),Link.Source.REFINED,preview));
             expect("VERIFIED");
             check(in.readLine().equals("VERIFIED "+preview.getBytes(StandardCharsets.UTF_8).length));
+            command.println("BUSY");check("IDLE".equals(in.readLine()));
+            System.out.println("PASS 配对态释放、单稿同步、终稿先保留、预览锁站与发送后解锁");
             System.out.println("PASS 合成音频 "+audio.length+" 字节 → 真实本机中文识别 "+updates+" 次更新 → 本机整理预览 → 隔离框读回");
             command.println("MANUAL");check("MANUAL".equals(in.readLine()));
             check(link.send(id(),Link.Source.CLIPBOARD,"https://example.org"));
@@ -183,8 +203,26 @@ final class Loop implements Direct.Identity,Link.Events {
         } finally {
             link.close();
             if(mac.isAlive()) mac.destroy();
-            ui.shutdownNow();
+            // 会话退出时还会投递最后一次状态。测试线程池须比连接线程活得更久。
+            try {
+                for(Thread task:Thread.getAllStackTraces().keySet()){
+                    if(!task.getName().equals("voicepen-direct")) continue;
+                    task.join(10000);
+                    check(!task.isAlive());
+                }
+            } finally {
+                ui.shutdown();
+                check(ui.awaitTermination(10,TimeUnit.SECONDS));
+            }
         }
     }
-    public static void main(String[] args) throws Exception { new Loop().run(); }
+    public static void main(String[] args) throws Exception {
+        // 仅在离线测试进程内生效。后台未捕获异常必须使整轮失败。
+        Thread.setDefaultUncaughtExceptionHandler((thread,error)->{
+            System.err.println("回环异常 "+thread.getName()+" "+error.getClass().getSimpleName());
+            for(StackTraceElement frame:error.getStackTrace()) System.err.println(frame);
+            System.exit(1);
+        });
+        new Loop().run();
+    }
 }

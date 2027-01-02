@@ -21,7 +21,7 @@ enum LaunchMode: Equatable {
 @MainActor
 final class InstanceGate {
     // 显示名与旧版共用的进程标识、锁目录分开。
-    static let displayName = "言漾 VoxRipple"
+    static let displayName = "言漾"
     static let product = "local.sbk.VoicePen"
     static var version: String { Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "未知版本" }
     private let identifier: String

@@ -23,7 +23,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 
 public class MainActivity extends Activity implements Phone.UI {
-    static final String APP_NAME="言漾 VoxRipple";
+    static final String APP_NAME="言漾";
     Link link;
     Home home;
     Phone phone;
@@ -33,12 +33,18 @@ public class MainActivity extends Activity implements Phone.UI {
     private Phone.Mode lastMode;
     private final Consumer<Boolean> blurListener=this::updateGlass;
     private boolean blurred, foreground;
+    boolean started;
     private AlertDialog sheet;
     private LinearLayout pairing;
     private Scanner scanner;
     private boolean scanAfterGrant;
     private boolean sticky;
     private int retries;
+    private static final int PICK_KEY=71, PICK_LIST=72;
+    private Stations stations;
+    private byte[] pendingKey;
+    private boolean damagedSites, readingSite;
+    private File stationFile(){return new File(getNoBackupFilesDir(),"stations");}
     // 只跟随当前默认网络。新网络可先于旧网络的 onLost 到达，旧回调不能断掉新会话。
     static final class NetworkWatch extends ConnectivityManager.NetworkCallback {
         private final ConnectivityManager manager;
@@ -115,6 +121,7 @@ public class MainActivity extends Activity implements Phone.UI {
     private final BroadcastReceiver screenOff=new BroadcastReceiver(){
         @Override public void onReceive(Context context, Intent intent){
             if(Intent.ACTION_SCREEN_OFF.equals(intent.getAction())){
+                home.active(false);
                 haptics.reset();
                 cues.silence();
                 ui.removeCallbacks(reconnect);
@@ -144,21 +151,25 @@ public class MainActivity extends Activity implements Phone.UI {
         try {
             site=new Wire.RelaySite(new String(asset("endpoint.txt",262),StandardCharsets.US_ASCII),asset("server.der",65536));
         } catch(IOException|GeneralSecurityException ignored){ /* 未预置有效站点时保留直连。 */ }
+        if(damagedSites || stations!=null) site=damagedSites?null:stations.current();
         Handler events=new Handler(Looper.getMainLooper());
         return new Direct(new PhoneKeys(getApplicationContext()),events::post,site);
     }
-    protected Capture createCapture() { return new AudioInput(); }
+    protected Capture createCapture() { return new AudioInput(this); }
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().setDecorFitsSystemWindows(false);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         // 前台与悬浮共用同一会话，避免重连、第二条麦路或重建后重发。
         phone=Bubble.shared();
+        try { stations=Stations.load(stationFile()); }
+        catch(IOException|GeneralSecurityException|RuntimeException invalid){damagedSites=true;}
         boolean reuse=phone!=null;
         link=reuse?phone.link:createLink();
         cues=new Cues(this);
+        cues.volume(getPreferences(MODE_PRIVATE).getInt("cueVolume",80));
         soundEnabled=getPreferences(MODE_PRIVATE).getBoolean("sounds",true);
-        if(!reuse) phone=new Phone(link,createCapture(),this);
+        if(!reuse) phone=new Phone(link,createCapture(),this,Phone.DraftStore.process);
         haptics.enable(getPreferences(MODE_PRIVATE).getBoolean("haptics",true));
         home=new Home(this);
         setContentView(home);
@@ -185,6 +196,7 @@ public class MainActivity extends Activity implements Phone.UI {
     }
     @Override protected void onStart() {
         super.onStart();
+        started=true;
         Bubble.enter(this);
         watchNetwork();
         getWindowManager().addCrossWindowBlurEnabledListener(blurListener);
@@ -195,6 +207,8 @@ public class MainActivity extends Activity implements Phone.UI {
     @Override protected void onResume() {
         super.onResume();
         foreground=true;
+        Bubble.warm(this);
+        home.active(unlocked());
         if(soundEnabled) cues.prepare();
         if(sheet!=null && sheet.isShowing()) sheet.dismiss();
         retries=0;
@@ -204,11 +218,16 @@ public class MainActivity extends Activity implements Phone.UI {
     }
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
+        if(focused && foreground && Bubble.enabled(this)) Bubble.warm(this);
+        if(home!=null) home.active(focused && foreground && unlocked());
         if(!focused){ haptics.reset(); cancelImage("已取消图片传输"); if(home!=null) home.resetTouch(); }
     }
+    boolean paired(){
+        return link instanceof Direct ? ((Direct)link).paired() : phone.status!=Link.Status.UNPAIRED;
+    }
+    boolean autoConnect(){return sticky;}
     boolean allowSide(){
-        return foreground && !isFinishing() && !isDestroyed() && unlocked() &&
-                phone.ready() && phone.mode==Phone.Mode.IDLE;
+        return foreground && !isFinishing() && !isDestroyed() && unlocked() && paired();
     }
     @Override public boolean speechAllowed(){
         return foreground && unlocked() &&
@@ -221,15 +240,15 @@ public class MainActivity extends Activity implements Phone.UI {
     }
     private void resumeConnection(){
         ui.removeCallbacks(reconnect);
-        if(foreground && !isFinishing() && sticky && link instanceof Direct &&
+        if(foreground && !isFinishing() && sticky && link instanceof Direct && !readingSite && ((Direct)link).canRetry() &&
                 !Bubble.waitingNetwork(phone,networks) &&
                 link.status()==Link.Status.OFFLINE && unlocked()) ((Direct)link).connect(null);
     }
     @Override protected void onPause() {
         foreground=false;
+        home.active(false);
         haptics.reset();
         cues.close();
-        Bubble.cancelRequest(this);
         ui.removeCallbacks(reconnect);
         closeScan();
         home.resetTouch();
@@ -237,6 +256,7 @@ public class MainActivity extends Activity implements Phone.UI {
         super.onPause();
     }
     @Override protected void onStop() {
+        started=false;
         unwatchNetwork();
         if(Bubble.leave(this)){
             ui.removeCallbacks(deadline);
@@ -277,7 +297,7 @@ public class MainActivity extends Activity implements Phone.UI {
     }
     private void updateGlass(boolean enabled) {
         blurred=enabled;
-        getWindow().setBackgroundBlurRadius(enabled ? Math.round(home.glass.d(48)) : 0);
+        getWindow().setBackgroundBlurRadius(enabled ? Math.round(home.glass.d(26)) : 0);
         home.blur=enabled;
         home.invalidate();
     }
@@ -296,7 +316,7 @@ public class MainActivity extends Activity implements Phone.UI {
         if(phone.status==Link.Status.READY){
             retries=0;
             if(!sticky && link instanceof Direct) enableResume(true);
-        } else if(foreground && sticky && link instanceof Direct && phone.status==Link.Status.OFFLINE){
+        } else if(foreground && sticky && link instanceof Direct && ((Direct)link).canRetry() && phone.status==Link.Status.OFFLINE){
             String route=((Direct)link).route();
             boolean relay=Direct.RELAY.equals(route) || Direct.AUTO.equals(route);
             if(retries<3 || relay){
@@ -305,7 +325,7 @@ public class MainActivity extends Activity implements Phone.UI {
                 retries=Math.min(retries+1,5);
             }
         }
-        if(phone.status==Link.Status.UNPAIRED || !sticky) Bubble.closeFor(this);
+        if(phone.status==Link.Status.UNPAIRED && !paired()) Bubble.closeFor(this);
         if(sheet!=null && sheet.isShowing() && pairing!=null) refreshPairing();
         String id=phone.busy()?phone.pending:null;
         if(!java.util.Objects.equals(waitingFor,id)) {
@@ -336,7 +356,7 @@ public class MainActivity extends Activity implements Phone.UI {
         if(!foreground) return;
         if(sheet!=null && sheet.isShowing() && sheetHint!=null){
             sheetHint.setText(message);sheetHint.setVisibility(View.VISIBLE);
-        } else home.announceForAccessibility(message);
+        } else home.setStateDescription(message);
     }
     @Override public void requirePairing() { settings(); }
 
@@ -352,7 +372,7 @@ public class MainActivity extends Activity implements Phone.UI {
                 }
                 phone.record();
                 break;
-            case RECORDING: phone.end(Phone.End.ORIGINAL); break;
+            case RECORDING: if(!phone.earlyTap()) phone.end(Phone.End.ORIGINAL); break;
             default: break;
         }
     }
@@ -362,8 +382,9 @@ public class MainActivity extends Activity implements Phone.UI {
             scanAfterGrant=grants.length>0 && grants[0]==PackageManager.PERMISSION_GRANTED;
             home.post(()->{if(scanAfterGrant) pendingScan(); else problem("未允许相机，可手动输入配对码");});
         }
-        if(code==15) home.post(()->problem(grants.length>0 && grants[0]==PackageManager.PERMISSION_GRANTED ?
-                "授权后请再次开启悬浮听写":"权限未开启，悬浮听写未启动"));
+        if(code==16) home.post(()->notice(grants.length>0 && grants[0]==PackageManager.PERMISSION_GRANTED ?
+                "已开启来电停录":"仅按系统通话模式和音频焦点停录"));
+        if(code==15) home.post(()->Bubble.warm(this));
         if(code==11) home.post(()->problem(grants.length>0 && grants[0]==PackageManager.PERMISSION_GRANTED ?
                 "麦克风已允许，请轻点开始":"未允许麦克风，未录音"));
     }
@@ -391,8 +412,19 @@ public class MainActivity extends Activity implements Phone.UI {
             else phone.image(id,bytes);
         }))) cancelImage("无法读取图片，请稍后再试");
     }
+    void copyDraft(String value) {
+        if(!foreground || !unlocked() || !phone.needsLocal() || value.trim().isEmpty()) return;
+        ClipData clip=ClipData.newPlainText("言漾草稿",value);
+        android.os.PersistableBundle extras=new android.os.PersistableBundle();
+        extras.putBoolean("android.content.extra.IS_SENSITIVE",true);
+        clip.getDescription().setExtras(extras);
+        try {
+            getSystemService(ClipboardManager.class).setPrimaryClip(clip);
+            notice("已复制到手机，未发送");
+        } catch(RuntimeException denied) { problem("无法复制，草稿已保留"); }
+    }
     void sendClipboard() {
-        if(link.voiceOnly()){ problem("远程仅支持听写，不读取剪贴板"); return; }
+        if(link.voiceOnly()){ problem("跨网不传剪贴板，不读取剪贴板"); return; }
         if(!foreground || phone.mode!=Phone.Mode.IDLE || !phone.available()) return;
         try {
             ClipData clip=getSystemService(ClipboardManager.class).getPrimaryClip();
@@ -464,12 +496,12 @@ public class MainActivity extends Activity implements Phone.UI {
         GradientDrawable track=surface(neutral(),12);
         track.setSize(dp(46),dp(22));
         track.setColor(new ColorStateList(states,dark()?
-                new int[]{0xff66d8ff,0xff6984a4}:new int[]{0xff1063ba,0xff647c9b}));
+                new int[]{0xff167aba,0xff53687e}:new int[]{0xff1063ba,0xff647c9b}));
         control.setTrackTintList(null);
         control.setTrackDrawable(track);
         control.setSwitchMinWidth(dp(46));
         control.setThumbTintList(new ColorStateList(states,dark()?
-                new int[]{0xff062947,0xfff7fbff}:new int[]{0xffffffff,0xfff7fbff}));
+                new int[]{0xffffffff,0xffdce7f3}:new int[]{0xffffffff,0xfff7fbff}));
     }
     private TextView action(String label,boolean main,Runnable handler){
         TextView button=text(label,15,false);
@@ -521,7 +553,10 @@ public class MainActivity extends Activity implements Phone.UI {
         };
         scroll.addView(column);
         int pad=dp(18);
-        column.setPadding(pad,pad,pad,pad);
+        // 把圆角留白留在视口内，上滑时尾行和滚动条均避开窗口圆角。
+        scroll.setPadding(0,dp(9),0,dp(13));
+        scroll.setClipToPadding(true);
+        column.setPadding(pad,dp(9),pad,dp(15));
         TextView heading=text(title,21,false);
         heading.setTypeface(android.graphics.Typeface.create("sans-serif-medium",0));
         heading.setPadding(0,0,0,dp(10));
@@ -592,9 +627,116 @@ public class MainActivity extends Activity implements Phone.UI {
         showSheet("输入配对码",column);
     }
     private void enableResume(boolean on){
-        if(!on){ Bubble.closeFor(this);ui.removeCallbacks(reconnect); }
+        if(!on) ui.removeCallbacks(reconnect);
         sticky=on;
         getPreferences(MODE_PRIVATE).edit().putBoolean("resume",on).apply();
+    }
+    private boolean stationIdle(){
+        return foreground && !isFinishing() && !isDestroyed() && unlocked() && link instanceof Direct &&
+                phone.mode==Phone.Mode.IDLE && phone.pending==null && !damagedSites && !readingSite;
+    }
+    // 只按已加载且有效的站点显示。已导入的清单即使过期或损坏也不回退。
+    private boolean usingBundledSite(){
+        return stations==null && !damagedSites && link instanceof Direct && ((Direct)link).hasSite();
+    }
+    private void stationMenu(){
+        if(!stationIdle()){notice("请先结束听写、配对或草稿操作");return;}
+        sheet.dismiss();pairing=null;
+        LinearLayout column=new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        if(stations!=null){
+            final Stations current=stations;
+            column.addView(text("清单版本 "+current.serial+(current.current().valid()?" · 两端请选择同一站点":" · 已过期，跨网已停止"),15,true));
+            for(int i=0;i<current.sites.length;i++){
+                final int index=i;
+                String name=(i==0?"主站":"备用站")+(i==current.index?" · 当前":"");
+                TextView item=action(name,i==current.index,()->{
+                    try { applyStation(current.select(index),current); }
+                    catch(IOException|GeneralSecurityException invalid){notice("站点已失效，请导入新清单");}
+                });
+                item.setEnabled(current.current().valid() && i!=current.index);
+                row(column,item);
+            }
+        } else if(usingBundledSite()){
+            String status=((Direct)link).paired()?"原配对继续使用。":"返回后即可扫描 Mac 的跨网配对码。";
+            column.addView(text("已内置主站。"+status+"仅换站时需要导入新清单。",15,true));
+        } else column.addView(text("首次导入请先选择独立保管的 station.pub，按可信渠道核对公钥指纹。",15,true));
+        column.addView(text("换站会断开旧跨网通道。原配对保留，跨网触控须重新授权，不会补发。",14,true));
+        String importTitle=stations!=null?"导入 .vrsites":usingBundledSite()?"换站时选择公钥":"选择独立公钥";
+        row(column,action(importTitle,!usingBundledSite(),()->pickStation(stations==null?PICK_KEY:PICK_LIST)));
+        row(column,action("返回",false,()->{sheet.dismiss();settings();}));
+        showSheet("跨网站点",column,false);
+    }
+    private void pickStation(int code){
+        if(!stationIdle()) return;
+        sheet.dismiss();
+        Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+        pick.putExtra(Intent.EXTRA_LOCAL_ONLY,true);
+        try { startActivityForResult(pick,code); }
+        catch(ActivityNotFoundException missing){pendingKey=null;notice("系统文件选择器不可用");}
+    }
+    @Override protected void onActivityResult(int code,int result,Intent data){
+        super.onActivityResult(code,result,data);
+        if(code!=PICK_KEY && code!=PICK_LIST) return;
+        byte[] approved=pendingKey;
+        pendingKey=null;
+        android.net.Uri uri=data==null?null:data.getData();
+        if(result!=RESULT_OK || uri==null || !"content".equals(uri.getScheme()) || damagedSites || readingSite) return;
+        Stations previous=stations;
+        readingSite=true;
+        new Thread(()->{
+            try(android.content.res.AssetFileDescriptor file=getContentResolver().openAssetFileDescriptor(uri,"r");
+                    InputStream in=file.createInputStream()){
+                int limit=code==PICK_KEY?51:Stations.MAX, n, total=0;
+                byte[] buf=new byte[limit+1];
+                while(total<=limit && (n=in.read(buf,total,buf.length-total))>0) total+=n;
+                if(total>limit) throw new IOException();
+                byte[] bytes=java.util.Arrays.copyOf(buf,total);
+                if(code==PICK_KEY){
+                    byte[] key=Stations.publicKey(bytes);
+                    String fingerprint=Stations.fingerprint(key);
+                    ui.post(()->{
+                        readingSite=false;
+                        resumeConnection();
+                        if(!stationIdle() || stations!=null) return;
+                        LinearLayout column=new LinearLayout(this);
+                        column.setOrientation(LinearLayout.VERTICAL);
+                        column.addView(text("请逐位核对签发方提供的 SHA-256 指纹。",15,true));
+                        TextView value=text(fingerprint.substring(0,32)+"\n"+fingerprint.substring(32),14,false);
+                        value.setTypeface(android.graphics.Typeface.MONOSPACE);
+                        column.addView(value);
+                        row(column,action("取消",false,()->sheet.dismiss()),action("一致，选清单",true,()->{
+                            pendingKey=key;pickStation(PICK_LIST);
+                        }));
+                        showSheet("核对公钥",column,false);
+                    });
+                } else {
+                    Stations next=Stations.install(previous,approved,bytes);
+                    ui.post(()->{readingSite=false;applyStation(next,previous);});
+                }
+            } catch(IOException|GeneralSecurityException|RuntimeException invalid){
+                ui.post(()->{readingSite=false;if(!isDestroyed()){
+                    notice("未导入，请核对签名、证书、有效期和递增版本");resumeConnection();
+                }});
+            }
+        },"voicepen-sites").start();
+    }
+    private void applyStation(Stations next,Stations previous){
+        if(stations!=previous || !stationIdle()){notice("当前非空闲，未换站");return;}
+        Direct direct=(Direct)link;
+        try {
+            if(!direct.switchSite(next.current(),stationIdle(),()->next.save(stationFile()))){
+                notice("正在配对或清单未授权原站，未换站");resumeConnection();return;
+            }
+        } catch(IOException|RuntimeException failed){ notice("未能保存清单，未换站");resumeConnection();return; }
+        stations=next;
+        if(sheet!=null) sheet.dismiss();
+        ui.removeCallbacks(reconnect);
+        Bubble.cancelRetry(phone);
+        retries=0;
+        resumeConnection();
+        notice(next.index==0?"已选择主站":"已选择备用站");
+        settings();
     }
     private void saveRoute(Direct direct,String destination,boolean forget){
         boolean relay=Direct.RELAY.equals(destination),backup=Direct.AUTO.equals(destination);
@@ -606,7 +748,6 @@ public class MainActivity extends Activity implements Phone.UI {
         boolean keep=direct.preferLocal(destination);
         sheet.dismiss();pairing=null;
         if(!keep){
-            Bubble.closeFor(this);
             direct.disconnect();
             if(!direct.route(destination)){ notice("线路未更改");return; }
         }
@@ -666,7 +807,7 @@ public class MainActivity extends Activity implements Phone.UI {
             row(column,local,action("切换到跨网",relay && !editing,()->saveRoute(direct,Direct.RELAY,false)));
             row(column,action("同网优先，跨网备用",Direct.AUTO.equals(direct.route()) && !editing,
                     ()->saveRoute(direct,Direct.AUTO,false)));
-            hint="请先在 Mac 开启跨网备用。同网不可用时会尝试跨网，仅听写和投递。";
+            hint="请先在 Mac 开启跨网备用。同网不可用时会尝试跨网，触控需单独授权。";
         } else {
             row(column,local);
             hint=direct.hasSite()?"先同网连接一次预置相同站点的 Mac，再切换跨网。":"本版未配置跨网服务";
@@ -701,18 +842,21 @@ public class MainActivity extends Activity implements Phone.UI {
             case READY: statusText.setText(detail.isEmpty()?"已连接 Mac":detail);break;
             case CONNECTING: statusText.setText(detail.isEmpty()?"正在连接 Mac":detail); break;
             case OFFLINE: statusText.setText(detail.isEmpty()?"Mac 已断开":detail);break;
-            default: statusText.setText(detail.isEmpty()?"在 Mac 菜单栏打开"+APP_NAME+"，\n选择「连接手机」，再扫描配对码。":detail);
+            default:
+                String guide=usingBundledSite()?"已内置主站。请在 Mac 选择「跨网配对…」，扫码后核对两端数字。":
+                        "在 Mac 菜单栏打开"+APP_NAME+"，\n选择「连接手机」，再扫描配对码。";
+                statusText.setText(detail.isEmpty()?guide:detail);
         }
         if(direct==null) return;
         if(direct.paired()){
-            statusText.setText(direct.routeName()+(direct.voiceOnly()?" · 仅听写":"")+" · "+statusText.getText());
+            statusText.setText(direct.routeName()+(direct.voiceOnly()?(direct.padAllowed()?" · 触控已授权":" · 仅听写"):"")+" · "+statusText.getText());
             statusText.setPadding(0,0,0,dp(6));
             if(!direct.relayOnly()) row(pairing,action("连接线路",false,()->routes(direct,Wire.validRoute(direct.route()))));
-            else pairing.addView(text("跨网配对仅用于听写。使用同网触控需解除后重新同网配对。",13,true));
+            else pairing.addView(text("跨网支持听写。经 Mac 本次授权后，还可使用跨网触控板。同网直连和传图需同网配对。",13,true));
         }
         switch(phone.status){
             case UNPAIRED:
-                if(direct.hasSite()) pairing.addView(text("异地首次连接请在 Mac 菜单选「跨网配对…」，双方核对数字后允许。",13,true));
+                if(direct.hasSite() && !usingBundledSite()) pairing.addView(text("异地首次连接请在 Mac 菜单选「跨网配对…」，双方核对数字后允许。",13,true));
                 row(pairing,action("扫描配对码",true,()->{sheet.dismiss();scan();}),action("手动输入",false,this::manual));
                 break;
             case CONNECTING:
@@ -739,7 +883,7 @@ public class MainActivity extends Activity implements Phone.UI {
                     pairing.removeAllViews();
                     row(pairing,action("保留",false,this::refreshPairing),action("确认解除",true,()->{
                         enableResume(false);
-                        try { direct.forget(); getPreferences(MODE_PRIVATE).edit().remove("remote").remove("routePeer").remove("useRemote").remove("useRelay").remove("useBackup").apply(); }catch(RuntimeException error){notice("未能解除，请重试");}
+                        try { direct.forget(); getPreferences(MODE_PRIVATE).edit().remove("remote").remove("routePeer").remove("useRemote").remove("useRelay").remove("useBackup").apply(); }catch(RuntimeException error){notice(direct.paired()?"未能解除，请重试":"配对已解除，系统密钥删除未确认");}
                     }));
                 }));
         }
@@ -795,9 +939,19 @@ public class MainActivity extends Activity implements Phone.UI {
         pairing.setOrientation(LinearLayout.VERTICAL);
         column.addView(pairing);
         refreshPairing();
+        if(link instanceof Direct){
+            if(damagedSites) column.addView(text("本机清单损坏，已暂停跨网。请通过受信安装流程恢复。",14,true));
+            else {
+                String siteName=stations==null?(usingBundledSite()?" · 已内置主站":""):
+                        !stations.current().valid()?" · 已过期":stations.index==0?" · 主站":" · 备用站";
+                row(column,action("跨网站点"+siteName,false,this::stationMenu));
+            }
+        }
         recentDrafts(column);
         if(!lastNotice.isEmpty()) column.addView(text(lastNotice,13,true));
-        if(phone.ready() && !link.voiceOnly())
+        if(phone.ready() && link.voiceOnly() && !link.padAllowed())
+            column.addView(text("在 Mac 的「连接手机」勾选本次允许跨网触控板。断线后需重新授权。",13,true));
+        if(phone.ready() && link.padAllowed())
             column.addView(text("Mac 允许本次触控后，滑动首页移动指针，长按语音键下半部可滑选退格、复制或粘贴。",13,true));
         String[] labels={"跟随系统","浅色","深色"};
         TextView[] options=new TextView[labels.length];
@@ -816,13 +970,40 @@ public class MainActivity extends Activity implements Phone.UI {
         sound.setText("提示音");
         styleSwitch(sound);
         sound.setChecked(soundEnabled);
+        TextView volumeTitle=text("提示音音量",13,true);
+        SeekBar volume=new SeekBar(this);
+        volume.setContentDescription("提示音音量");
+        volume.setMax(100);
+        ColorStateList accent=ColorStateList.valueOf(home.glass.primary());
+        volume.setProgressTintList(accent);
+        volume.setThumbTintList(accent);
+        volume.setEnabled(soundEnabled);
+        volume.setProgress(getPreferences(MODE_PRIVATE).getInt("cueVolume",80));
+        volumeTitle.setText("提示音音量  "+volume.getProgress()+"%");
+        volume.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+            private boolean tracking;
+            public void onStartTrackingTouch(SeekBar bar){tracking=true;}
+            public void onProgressChanged(SeekBar bar,int value,boolean user){
+                volumeTitle.setText("提示音音量  "+value+"%");
+                if(user && !tracking) onStopTrackingTouch(bar);
+            }
+            public void onStopTrackingTouch(SeekBar bar){
+                tracking=false;
+                getPreferences(MODE_PRIVATE).edit().putInt("cueVolume",bar.getProgress()).apply();
+                cues.volume(bar.getProgress());
+                if(soundEnabled && foreground && phone.mode==Phone.Mode.IDLE) cues.preview();
+            }
+        });
         sound.setOnCheckedChangeListener((button,on)->{
             haptics.touch(column,on?Haptics.Touch.TOGGLE_ON:Haptics.Touch.TOGGLE_OFF);
             getPreferences(MODE_PRIVATE).edit().putBoolean("sounds",on).apply();
             soundEnabled=on;
+            volume.setEnabled(on);
             if(on) cues.prepare(); else cues.close();
         });
         column.addView(sound);
+        column.addView(volumeTitle);
+        column.addView(volume,LinearLayout.LayoutParams.MATCH_PARENT,dp(48));
         Switch feedback=new Switch(this);
         feedback.setText("触感反馈");
         styleSwitch(feedback);
@@ -833,21 +1014,28 @@ public class MainActivity extends Activity implements Phone.UI {
             if(on) haptics.touch(column,Haptics.Touch.TOGGLE_ON);
         });
         column.addView(feedback);
+        if(getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEPHONY) &&
+                checkSelfPermission(Manifest.permission.READ_PHONE_STATE)!=PackageManager.PERMISSION_GRANTED){
+            row(column,action("开启来电停录（仅通话状态）",false,()->{
+                sheet.dismiss();
+                requestPermissions(new String[]{Manifest.permission.READ_PHONE_STATE},16);
+            }));
+        }
         Switch floating=new Switch(this);
         floating.setText("悬浮听写");
         styleSwitch(floating);
         floating.setMinHeight(dp(62));
-        floating.setChecked(Bubble.visible);
+        floating.setChecked(Bubble.enabled(this));
         floating.setOnCheckedChangeListener((button,enabled)->{
             haptics.touch(column,enabled?Haptics.Touch.TOGGLE_ON:Haptics.Touch.TOGGLE_OFF);
             sheet.dismiss();Bubble.toggle(this,enabled);
         });
         column.addView(floating);
-        column.addView(text("轻点竖键开录，再点发送原文。临时断线或锁屏会停采，重连或解锁后仅待机。可从通知停止，手动断开或撤权后需重新开启。",13,true));
+        column.addView(text("配对后即可开启，授权一次。离开言漾显示竖键，回来时隐藏。琥珀点表示未就绪。临时断线自动重连，手动断开暂停重连。解锁后只待机，轻点才收音。可在通知中停止。",13,true));
         TextView detail=text(blurred?"壁纸模糊随系统调整":"已使用柔和底色，系统未开启窗口模糊",13,true);
         detail.setPadding(0,0,0,dp(6));
         column.addView(detail);
         row(column,action("完成",false,()->sheet.dismiss()));
-        showSheet(APP_NAME+" 设置",column);
+        showSheet(APP_NAME,column);
     }
 }

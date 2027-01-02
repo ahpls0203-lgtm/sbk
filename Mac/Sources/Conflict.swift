@@ -6,13 +6,13 @@ final class Conflict: NSObject {
     private let panel: NSPanel
     private let drafts: [Draft]
     private var viewer: NSWindow?
-    private let name = InstanceGate.displayName + " " + InstanceGate.version
+    private let name = InstanceGate.displayName
     init(_ detail:String, drafts:[Draft], startup:Bool) {
         self.drafts = drafts
         panel = NSPanel(contentRect:NSMakeRect(0,0,436,230),styleMask:[.titled,.nonactivatingPanel],
                         backing:.buffered,defer:false)
         super.init()
-        panel.title = name + (startup ? " · 本次未启动" : " · 已暂停")
+        panel.title = InstanceGate.displayName
         panel.isReleasedWhenClosed = false
         panel.isRestorable = false
         panel.hidesOnDeactivate = false
@@ -45,7 +45,7 @@ final class Conflict: NSObject {
         if viewer == nil {
             let w = NSWindow(contentRect:NSMakeRect(0,0,470,300),styleMask:[.titled,.closable,.resizable],
                              backing:.buffered,defer:false)
-            w.title = name + " · 保留稿，退出前请手动复制保存"
+            w.title = InstanceGate.displayName
             w.isReleasedWhenClosed = false
             w.isRestorable = false
             w.sharingType = .none

@@ -29,6 +29,11 @@ final class Phone implements Link.Events {
     private final Capture capture;
     private UI ui;
     private boolean heard;
+    private long startedAt;
+    private final java.util.function.LongSupplier clock;
+    boolean earlyTap(){
+        return mode==Mode.RECORDING && !heard && clock.getAsLong()-startedAt<280;
+    }
     private String editorTicket;
     // 只有当前连接返回的本轮终稿可跨网确认。草稿只保留文字和核对状态，不带投递资格。
     private boolean remoteDraft;
@@ -37,12 +42,12 @@ final class Phone implements Link.Events {
     boolean receiving(){return mode==Mode.RECORDING && heard;}
     // 悬浮键只接受明确的开录和原文结束。未收到首帧或仍在收尾时，可取消，不能补发。
     void sideTap(){
-        if(!ready() || !ui.speechAllowed()) return;
+        if(!ready() || !ui.speechAllowed() || earlyTap()) return;
         if(mode==Mode.IDLE) record();
         else if(receiving()) end(End.ORIGINAL);
         else if(mode==Mode.RECORDING || mode==Mode.DRAINING) cancel();
         else if(mode==Mode.SENDING) ui.notice("等待 Mac 回执，请勿重发");
-        else if(editing()) ui.notice("请回到言漾 VoxRipple 核对手机草稿");
+        else if(editing()) ui.notice("请回到言漾核对手机草稿");
     }
     Link.Status status=Link.Status.UNPAIRED;
     Mode mode=Mode.IDLE;
@@ -57,7 +62,12 @@ final class Phone implements Link.Events {
         String label(){return review==Review.NONE ? (raw==null?"编辑稿":"润色预览") : review.title;}
         Draft(String text,String raw,Review review){ this.text=text; this.raw=raw; this.review=review; }
     }
-    private final ArrayList<Draft> drafts=new ArrayList<>();
+    // 仅由主线程持有文字。进程退出即清空，绝不保留 Activity、连接或跨网发送资格。
+    static final class DraftStore {
+        static final DraftStore process=new DraftStore();
+        private final ArrayList<Draft> items=new ArrayList<>();
+    }
+    private final ArrayList<Draft> drafts;
     int draftCount(){ return drafts.size(); }
     Draft draftAt(int index){return drafts.get(index);}
     Review draftReview(int index){ return drafts.get(index).review; }
@@ -67,6 +77,15 @@ final class Phone implements Link.Events {
     private Link.Source sending;
     private boolean closed,imageJob,committed,uploaded;
     Phone(Link link,Capture capture,UI ui) {
+        this(link,capture,ui,new DraftStore());
+    }
+    Phone(Link link,Capture capture,UI ui,DraftStore store) {
+        this(link,capture,ui,store,()->System.nanoTime()/1_000_000L);
+    }
+    Phone(Link link,Capture capture,UI ui,DraftStore store,java.util.function.LongSupplier clock) {
+        this.clock=clock;
+        drafts=store.items;
+        if(!drafts.isEmpty()) recovery=drafts.get(0).text;
         this.link=link;
         this.capture=capture;
         this.ui=ui;
@@ -89,7 +108,7 @@ final class Phone implements Link.Events {
         ui.update();
     }
     private void lockEditor(){
-        if(editorTicket!=null || !ready() || link.voiceOnly()) return;
+        if(editorTicket!=null || !ready()) return;
         String id=id();
         if(link.beginEditing(id)) editorTicket=id;
     }
@@ -99,6 +118,7 @@ final class Phone implements Link.Events {
     void record() {
         if(mode!=Mode.IDLE || !available() || !ui.speechAllowed()) return;
         heard=false;
+        startedAt=clock.getAsLong();
         final String id=id();
         pending=id;
         sequence=-1;
@@ -114,6 +134,9 @@ final class Phone implements Link.Events {
                 ui.level(value);
                 if(!heard && ready()){ heard=true; ui.feedback(link.engine()==Link.Engine.LOCAL?Cue.LOCAL:Cue.START); }
             }
+            public void fallback(){
+                if(accepts(id) && mode==Mode.RECORDING) ui.notice("蓝牙耳麦不可用，已切回手机麦克风");
+            }
             public void failed(){ Phone.this.failed(id,"MIC"); }
         })) failed(id,"MIC");
     }
@@ -121,10 +144,10 @@ final class Phone implements Link.Events {
         if(mode!=Mode.RECORDING) return;
         if(!ui.speechAllowed() || capture.silenced()){ failed(pending,"MIC"); return; }
         capture.stop();
-        ending=choice;
+        ending=choice==End.POLISH && link.onlyFinal()?End.EDIT:choice;
         String id=pending;
         change(Mode.DRAINING);
-        if(!ready() || !link.finish(id,choice.name())) failed(id);
+        if(!ready() || !link.finish(id,ending.name())) failed(id);
     }
     @Override public void transcript(String id,long next,String value,boolean complete) {
         if(!accepts(id) || (mode!=Mode.RECORDING && mode!=Mode.DRAINING) || value==null || next<=sequence) return;
@@ -138,7 +161,7 @@ final class Phone implements Link.Events {
         original=text;
         remoteDraft=link.voiceOnly();
         pending=null;
-        if(ending==End.EDIT) change(Mode.EDITING);
+        if(ending==End.EDIT || ending==End.POLISH && link.onlyFinal()) change(Mode.EDITING);
         else if(ending==End.POLISH) {
             pending=id();
             String job=pending;
@@ -157,8 +180,9 @@ final class Phone implements Link.Events {
     boolean keepDraft(){return editing() && (needsLocal() || !ready()) && !empty(text);}
     void dismissEditor(){
         if(!editing()) return;
-        if(mode==Mode.PREVIEW && !keepDraft()) raw(); else cancel();
+        if(canRestoreRaw() && !keepDraft()) raw(); else cancel();
     }
+    boolean canRestoreRaw(){return mode==Mode.PREVIEW && !original.equals(text);}
     void raw() {
         if(mode!=Mode.PREVIEW) return;
         text=original;
@@ -172,7 +196,7 @@ final class Phone implements Link.Events {
         transmit(mode==Mode.PREVIEW?Link.Source.REFINED:Link.Source.EDITED,text);
     }
     void clipboard(String content) {
-        if(link.voiceOnly()){ ui.notice("远程仅支持听写"); return; }
+        if(link.voiceOnly()){ ui.notice("跨网不传剪贴板"); return; }
         if(mode!=Mode.IDLE || !available()) return;
         if(empty(content)) { ui.notice("剪贴板没有可发送的文字"); return; }
         transmit(Link.Source.CLIPBOARD,content);
@@ -262,7 +286,7 @@ final class Phone implements Link.Events {
             ui.feedback(uncertain?Cue.CHECK:Cue.FAILED);
         }
     }
-    private void restore() {
+    private void saveDraft() {
         if(!(mode==Mode.SENDING && sending==Link.Source.CLIPBOARD) && !empty(text)){
             boolean preview=mode==Mode.PREVIEW || mode==Mode.SENDING && sending==Link.Source.REFINED;
             String raw=preview?original:null;
@@ -272,6 +296,9 @@ final class Phone implements Link.Events {
             if(drafts.size()>DRAFT_LIMIT) drafts.remove(drafts.size()-1);
             recovery=text;
         }
+    }
+    private void restore() {
+        saveDraft();
         review=Review.NONE;
         text=original="";
         change(Mode.IDLE);
@@ -318,6 +345,11 @@ final class Phone implements Link.Events {
                   empty(text)?"收音或转写中断，未发送":"已中断，未发送，片段保留在手机");
         ui.feedback(cue);
     }
+    @Override public void routeChanged(){
+        if(closed) return;
+        if(!link.padAllowed()) padDenied();
+        ui.update();
+    }
     @Override public void status(Link.Status next) {
         if(closed) return;
         remoteDraft=false;
@@ -361,7 +393,7 @@ final class Phone implements Link.Events {
         if(speaking) ui.feedback(Cue.CANCEL);
     }
     boolean canPoint(){
-        return ready() && !link.voiceOnly() && (mode==Mode.IDLE || mode==Mode.RECORDING);
+        return ready() && link.padAllowed() && (mode==Mode.IDLE || mode==Mode.RECORDING);
     }
     private boolean dragging;
     void releasePointer(){
@@ -391,6 +423,9 @@ final class Phone implements Link.Events {
     }
     void close() {
         if(closed) return;
+        if(mode==Mode.SENDING && !imageJob && sending!=Link.Source.CLIPBOARD) review=Review.CHECK;
+        if(mode!=Mode.IDLE && !imageJob) saveDraft();
+        finishEditing();
         closed=true;
         capture.stop();
         releasePointer();

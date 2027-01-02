@@ -8,7 +8,10 @@ final class PhoneBridge {
     var speechIssue: (() -> SpeechIssue?)?
     var secure: () -> Bool = { false }
     var fault: (SpeechIssue) -> Void = { _ in }
-    private var held = false
+    var isolateDraft:() -> Void = {}
+    private var held = false {
+        didSet { if held && !oldValue { isolateDraft() } }
+    }
     private func observeProtection() {
         if !held && secure() { held = true; version = nil }
     }
@@ -20,6 +23,7 @@ final class PhoneBridge {
         if let speechIssue { return speechIssue() == nil }
         return available()
     }
+    var localRefine: () -> Bool = { true }
     var model: () async throws -> Bailian? = { nil }
     var board: () -> Int = { 0 }
     var imageBoard: () -> Int? = { nil }
@@ -30,6 +34,18 @@ final class PhoneBridge {
     var deliver: (String,Int,Bool) async -> Outcome = { _,_,_ in .stored }
     var pointer: (String,Double,Double) -> Bool = { _,_,_ in false }
     var release: () -> Void = {}
+    private(set) var remotePadSupported = false
+    private var grant:String?
+    var remotePadEnabled:Bool { grant != nil }
+    var padChanged:() -> Void = {}
+    // 授权限定本条已认证连接。撤权后旧队列的标记即使晚到也无效。
+    func authorizeRemotePad(_ enabled:Bool) {
+        grant = nil
+        release()
+        guard remotePadSupported, let server, server.connected, server.remote else { return }
+        if enabled { grant = UUID().uuidString }
+        server.send("pad-grant " + (grant ?? "off"))
+    }
     var report: (String,Draft?) -> Void = { _,_ in }
     enum Feedback {
         case start, audio(AVAudioPCMBuffer), transcript(String), draining, prepared, working
@@ -38,7 +54,25 @@ final class PhoneBridge {
     var feedback:(Feedback) -> Void = { _ in }
     var usage: (String,Double) -> Void = { _,_ in }
     private weak var server: DirectServer?
-    private var used = Set<UUID>()
+    struct RecentIDs {
+        private var members = Set<UUID>()
+        private var queue = [UUID]()
+        private var head = 0
+        let capacity:Int
+        init(capacity:Int = 16384) { self.capacity = capacity }
+        func contains(_ id:UUID) -> Bool { members.contains(id) }
+        mutating func insert(_ id:UUID) -> Bool {
+            guard members.insert(id).inserted else { return false }
+            if queue.count < capacity { queue.append(id) }
+            else {
+                members.remove(queue[head])
+                queue[head] = id
+                head = (head+1) % capacity
+            }
+            return true
+        }
+    }
+    private var used = RecentIDs()
     private var current: String?
     private var task: Task<Void,Never>?
     private var audio: PCM.Continuation?
@@ -56,9 +90,12 @@ final class PhoneBridge {
     private var editorTicket:String?
     private var returning:Task<Void,Never>?
     var active: Bool { current != nil }
+    private var editorPending = false
+    var siteBusy:Bool { active || returning != nil || editorPending || editorTicket != nil }
 
     func bind(_ server: DirectServer) {
         self.server = server
+        server.stationBusy = { [weak self] in self?.siteBusy != false }
         server.onFrame = { [weak self] frame in self?.handle(frame) == true }
         server.onDisconnect = { [weak self] in self?.disconnect() }
     }
@@ -79,12 +116,15 @@ final class PhoneBridge {
         latest = ""
     }
     func disconnect() {
+        remotePadSupported = false
+        grant = nil
         release()
         editorTicket = nil
+        editorPending = false
         observeProtection()
         let partial = held || latest.isEmpty ? nil : Draft(latest, partial:true)
         let unknown = writing
-        let busy = active || returning != nil
+        let busy = active || returning != nil || editorPending
         returning?.cancel()
         returning = nil
         clear()
@@ -102,7 +142,7 @@ final class PhoneBridge {
         case .phoneBusy: code="BUSY"
         case .noFrames, .stalled, .silence: code="AUDIO"
         case .quota, .limited: code="LIMIT"
-        case .access, .preparation: code="ACCESS"
+        case .access, .preparation, .model: code="ACCESS"
         case .network, .handshake, .timeout: code="NETWORK"
         default: code="SPEECH"
         }
@@ -118,11 +158,12 @@ final class PhoneBridge {
         server?.send("fail " + id,body:Data(code.utf8))
     }
     private func discardTicket() {
-        original = ""; version = nil; held = false
+        original = ""; version = nil; held = false; editorPending = false
         returning?.cancel(); returning = nil
     }
     // REFUSED 兼容旧手机的保稿分支，附体只说明去向，不能冒充已备板或已写入。
     private func keepOnPhone(_ id:String, polishing:Bool = false) {
+        isolateDraft()
         let cause:SpeechIssue = held ? .phoneSecure : .phoneRisk
         clear()
         discardTicket()
@@ -141,10 +182,10 @@ final class PhoneBridge {
             }
         }
     }
-    // 跨网只开放本连接听写及其后续投递。再由原协议验证票号、顺序和正文。
+    // 跨网听写白名单不含触控。触控帧须另验本次标记、动作和空正文。
     nonisolated static func remoteAllows(_ fields:[String], hasDraft:Bool) -> Bool {
         switch fields.first {
-        case "start","audio","finish","cancel": return true
+        case "start","audio","finish","cancel","edit": return true
         case "polish": return hasDraft
         case "send": return hasDraft && fields.count == 3 && ["ORIGINAL","EDITED","REFINED"].contains(fields[2])
         default: return false
@@ -152,15 +193,26 @@ final class PhoneBridge {
     }
     private func handle(_ frame: PhoneFrame) -> Bool {
         let f = frame.fields, body = frame.body
-        if server?.remote == true, !Self.remoteAllows(f,hasDraft:!original.isEmpty) { return false }
-        if f.count == 4, f[0] == "pad", body.isEmpty {
+        let remote = server?.remote == true
+        if remote && f == ["pad-ready"] && body.isEmpty {
+            if !remotePadSupported { remotePadSupported = true; padChanged() }
+            return true
+        }
+        if remote && f.first != "pad" && !Self.remoteAllows(f,hasDraft:!original.isEmpty) { return false }
+        if f.first == "pad" {
+            guard f.count == (remote ? 5 : 4), body.isEmpty else { return false }
+            if remote && (grant == nil || f[4] != grant) {
+                release()
+                server?.send("denied")
+                return true
+            }
             guard ["MOVE","LEFT_CLICK","RIGHT_CLICK","DOWN","UP","SCROLL","BACKSPACE","COPY","PASTE","RELEASE_ALL"].contains(f[1]),
                   let x = Double(f[2]), let y = Double(f[3]), x.isFinite, y.isFinite,
                   abs(x)<=4096, abs(y)<=4096 else { return false }
             if f[1] == "RELEASE_ALL" { release(); return true }
-            // 只在同网收音期间允许换焦。收尾、投递、编辑及等待下一帧时仍锁住触控。
+            // 收音期间只允许指针动作。收尾、投递、编辑及等待下一帧时仍锁住触控。
             let pointing = audio != nil && !draining && ["MOVE","LEFT_CLICK","RIGHT_CLICK","DOWN","UP","SCROLL"].contains(f[1])
-            let idle = !active && returning == nil && editorTicket == nil
+            let idle = !siteBusy
             if !(idle || pointing) || (pointing && held) || !available() || !pointer(f[1],x,y) { release(); server?.send("denied") }
             return true
         }
@@ -202,10 +254,11 @@ final class PhoneBridge {
             }
             return true
         }
-        guard used.count < 16384, used.insert(uuid).inserted else { return false }
+        guard used.insert(uuid) else { return false }
         if f[0] == "edit", f.count == 2, body.isEmpty {
             guard !active, editorTicket == nil else { return false }
             release()
+            editorPending = false
             editorTicket = id
             return true
         }
@@ -216,6 +269,7 @@ final class PhoneBridge {
         }
         let startRequest = f[0]=="start" && f.count==2 && body.isEmpty
         let returningSpeech = (f[0]=="send" && f.count==3 && f[2] != "CLIPBOARD") || f[0]=="polish"
+        if returningSpeech { editorPending = false }
         if startRequest || returningSpeech {
             if startRequest { discardTicket() }
             guard speechAllowed() else { failed(id,issue:speechIssue?() ?? .phoneBusy); return true }
@@ -308,7 +362,7 @@ final class PhoneBridge {
         samples = 0
         version = held ? nil : board()
         original = ""
-        let pipe = PCM.makeStream(bufferingPolicy:.bufferingOldest(250))
+        let pipe = PCM.makeStream(bufferingPolicy:.bufferingOldest(1200))
         audio = pipe.continuation
         finalOnly = false
         feedback(.start)
@@ -338,7 +392,7 @@ final class PhoneBridge {
                 usage(value,Double(samples)/16000)
                 clear()
                 // 直接投递或润色还会接着发一帧。往返期间维持收尾，旧客户端也不闪暂存。
-                if endIntent == "EDIT" { feedback(.prepared) }
+                if endIntent == "EDIT" { editorPending = true; feedback(.prepared) }
                 else {
                     let delay = endIntent.isEmpty ? 850 : 3000
                     returning = Task { [weak self] in
@@ -348,26 +402,41 @@ final class PhoneBridge {
                         feedback(.prepared)
                     }
                 }
-                report(endIntent == "EDIT" ? "已回传手机 · 待确认" : "已回传手机 · 等待指令",nil)
+                // 发送可能同步触发断链。先保留终稿，保护态不把正文或旧稿露给菜单。
+                observeProtection()
+                report(endIntent == "EDIT" ? "手机成稿 · 待确认" : "手机成稿 · 等待指令",
+                       held ? nil : Draft(value,finalOnly:finalOnly))
                 server?.send("final \(id) \(sequence+1)",body:Data(value.utf8))
             } catch { if id == current { failed(id,issue:(error as? Notice)?.issue ?? .recognition) } }
         }
     }
+    func refined(_ text:String, request:(Bailian,String) async throws -> String = {
+        try await $0.polishCandidate($1)
+    },load:() async throws -> Bailian?) async throws -> String {
+        if finalOnly { return text }
+        if localRefine() { return try Refine.local(text) }
+        guard let cloud = try await load() else { return try Refine.local(text) }
+        observeProtection()
+        guard !held, !Task.isCancelled else { throw CancellationError() }
+        if localRefine() { return try Refine.local(text) }
+        let candidate = try await request(cloud,text)
+        try Task.checkCancellation()
+        return try await Refine.dictation(candidate,original:text,terms:cloud.confirmedTerms)
+    }
     private func polish(_ id: String,_ text: String) {
+        if finalOnly { failed(id,issue:.preparation); return }
         if held { keepOnPhone(id,polishing:true); return }
         feedback(.working)
         timeout(id,25)
         task = Task { [self] in
             do {
                 try Task.checkCancellation()
-                let value: String
-                if finalOnly { value = text }
-                else if let cloud = try await authorizedModel(id) { value = try await cloud.polish(text) }
-                else { value = try Refine.local(text) }
+                let value = try await refined(text) { try await authorizedModel(id) }
                 guard current == id else { return }
                 observeProtection()
                 if held { keepOnPhone(id,polishing:true);return }
                 clear()
+                editorPending = true
                 feedback(.prepared)
                 report(value==text ? "手机稿已检查，无需改动" : "已回传手机预览",nil)
                 server?.send("polished \(id)",body:Data(value.utf8))

@@ -43,3 +43,11 @@ test-permit
 # 仅保留可复用的图稿源
 /output/*
 !/output/图稿源文件/
+
+# 排除自建站点、许可表和本地签名材料
+*.vrsites
+*.pass
+*.pub
+permits.txt
+routes.txt
+Relay/

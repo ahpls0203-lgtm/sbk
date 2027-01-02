@@ -19,6 +19,17 @@ final class Learning {
         inBounds = nil
         sample = nil
     }
+    static func contains(_ cursor:NSRange, insertion:NSRange, delta:Int) -> Bool {
+        (-insertion.length...80).contains(delta) && cursor.location >= insertion.location &&
+            NSMaxRange(cursor) <= NSMaxRange(insertion) + delta
+    }
+    private static func composing(_ element:AXUIElement) -> Bool {
+        guard let ref = FocusTarget.get(element,"AXMarkedTextRange") else { return false }
+        var marked = CFRange()
+        guard CFGetTypeID(ref) == AXValueGetTypeID(),
+              AXValueGetValue(ref as! AXValue,.cfRange,&marked) else { return true }
+        return marked.location >= 0 && marked.location != NSNotFound && marked.length > 0
+    }
     func watch(_ target: FocusTarget, range: NSRange, total: Int, text: String,
                record: @escaping (String, String) -> Void) {
         stop()
@@ -40,17 +51,23 @@ final class Learning {
             guard AXObserverAddNotification(registration, element, name as CFString, ref) == .success else { return }
         }
         observer = registration
+        // 拼音选词时临时串会改变总长度。只给本次插入段临时扩容，绝不扩大采样范围。
+        func delta() -> Int? {
+            guard let n = FocusTarget.get(target.element,kAXNumberOfCharactersAttribute) as? Int else { return nil }
+            return n - total
+        }
         inBounds = {
             guard let now = FocusTarget.current(), CFEqual(now.element, target.element), !now.sensitive,
-                  let r = now.range() else { return false }
-            return r.location >= range.location && NSMaxRange(r) <= NSMaxRange(range)
+                  let r = now.range(), let offset = delta() else { return false }
+            return Self.contains(r,insertion:range,delta:offset)
         }
         sample = { [weak self] in
-            guard let self, self.inBounds?() == true,
-                  FocusTarget.get(target.element, kAXNumberOfCharactersAttribute) as? Int == total else {
+            guard let self, self.inBounds?() == true else {
                 self?.stop()
                 return
             }
+            guard delta() == 0, target.range()?.length == 0,
+                  !Self.composing(target.element) else { return }
             var window = CFRange(location: range.location, length: range.length)
             var result: CFTypeRef?
             guard let parameter = AXValueCreate(.cfRange, &window),
@@ -58,8 +75,7 @@ final class Learning {
                                                             parameter, &result) == .success,
                   let revised = result as? String, revised.utf16.count == range.length else { self.stop(); return }
             if revised == text { return }
-            self.stop()
-            if let (a, b) = Term.difference(text, revised) { record(a, b) }
+            if let (a, b) = Term.difference(text, revised) { self.stop(); record(a, b) }
         }
         workspaceToken = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
@@ -72,7 +88,7 @@ final class Learning {
     }
     private func notice(_ name: String) {
         guard name != kAXFocusedUIElementChangedNotification, inBounds?() == true else { stop(); return }
-        guard name == kAXValueChangedNotification else { return }
+        guard name == kAXValueChangedNotification || name == kAXSelectedTextChangedNotification else { return }
         settling?.cancel()
         settling = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(650))

@@ -3,20 +3,21 @@ import Speech
 
 // 回执只存预定义阶段，绝不保留服务响应、录音、窗口或错误对象。
 enum SpeechIssue: String, Codable {
+    case accessibility = "辅助功能未授权"
     case monitor = "按键监听中断", permission = "麦克风未授权", unavailable = "音频输入不可用"
     case noFrames = "未收到音频", stalled = "收音断流", backlog = "音频积压"
     case preparation = "识别未就绪", expired = "开录等待超时", focus = "开录目标变化"
     case secure = "安全输入保护", suspended = "系统会话暂停"
     case handshake = "服务握手超时", network = "识别连接中断", timeout = "收尾超时"
     case access = "识别访问受限", quota = "识别额度或账户受限", limited = "识别请求过于频繁"
-    case service = "服务拒绝任务", incomplete = "识别结果不完整", empty = "识别无文字"
+    case service = "服务拒绝任务", model = "业务空间找不到模型", incomplete = "识别结果不完整", empty = "识别无文字"
     case recognition = "识别中断", silence = "输入全为静音", size = "整段超出上限"
     case refinement = "整理未完成", blockedEdit = "原稿保护", unverified = "写入待核对", board = "留板失败"
     case phoneBusy = "Mac 正忙", phoneSecure = "安全输入，稿件留手机", phoneRisk = "目标受保护或不明，稿件留手机"
     var stage:String {
         switch self {
         case .monitor, .suspended: return "监听"
-        case .permission, .preparation, .focus, .expired, .secure, .phoneBusy: return "开录"
+        case .permission, .accessibility, .preparation, .focus, .expired, .secure, .phoneBusy: return "开录"
         case .unavailable, .noFrames, .stalled, .backlog, .silence, .size: return "收音"
         case .refinement, .blockedEdit: return "整理"
         case .unverified, .board, .phoneSecure, .phoneRisk: return "交付"

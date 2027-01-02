@@ -8,11 +8,110 @@ final class PhonePane: NSObject, NSWindowDelegate {
     private let session: Session
     private let bridge = PhoneBridge()
     private let pad = Trackpad()
+    private let remotePad = Trackpad()
     private var server: DirectServer?
     private var preparing:Task<Void,Never>?
     private var removing=false
     private var exportPanel:NSSavePanel?
-    private let site = RelaySite.bundled()
+    private let book = RelayBook()
+    private var site:RelaySite? { book.site }
+    private var inspectingSite = false
+    private var canSwitch:Bool {
+        session.allowed() && !session.running && !session.blocked && !bridge.siteBusy && !removing && !inspectingSite &&
+            preparing == nil && exportPanel == nil && !pairingSetup && server?.canChangeSite != false
+    }
+    func siteMenu() -> NSMenu {
+        let menu = NSMenu(title:"跨网站点")
+        menu.autoenablesItems = false
+        func add(_ title:String,action:Selector? = nil,index:Int = -1) {
+            let item = menu.addItem(withTitle:title,action:action,keyEquivalent:"")
+            item.tag = index
+            item.target = self
+            item.isEnabled = action != nil && canSwitch && !book.damaged
+            if index >= 0 { item.state = index == book.index ? .on : .off }
+        }
+        if let list = book.manifest {
+            let date = Date(timeIntervalSince1970:Double(list.expires)).formatted(date:.abbreviated,time:.shortened)
+            add("版本 \(list.serial) · \(list.valid ? "有效至" : "已过期") \(date)")
+            for (i,_) in list.sites.enumerated() {
+                add(i == 0 ? "主站" : "备用站",action:list.valid ? #selector(selectSite(_:)) : nil,index:i)
+            }
+            add("两端须选择同一站点")
+        } else {
+            add(book.damaged ? "本机清单损坏，跨网已暂停" : site == nil ? "尚未配置站点" : "使用内置站点")
+        }
+        menu.addItem(.separator())
+        add("导入离线签名清单…",action:#selector(importSites))
+        return menu
+    }
+    private func chooseFile(_ title:String,extension suffix:String) throws -> Data? {
+        let panel = NSOpenPanel()
+        panel.title = title
+        panel.message = title
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.resolvesAliases = false
+        if let type = UTType(filenameExtension:suffix) { panel.allowedContentTypes = [type] }
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        let info = try url.resourceValues(forKeys:[.fileSizeKey,.isRegularFileKey,.isSymbolicLinkKey])
+        guard url.isFileURL, info.isRegularFile == true, info.isSymbolicLink != true,
+              let size = info.fileSize, (1...100_000).contains(size), canSwitch else { throw Notice("请选择有效的本地文件") }
+        return try Data(contentsOf:url)
+    }
+    @objc private func importSites() { applySite(nil) }
+    @objc private func selectSite(_ item:NSMenuItem) { applySite(item.tag) }
+    private func applySite(_ index:Int?) {
+        guard canSwitch else { return }
+        Task { await verifySite(index) }
+    }
+    private func verifySite(_ index:Int?) async {
+        guard canSwitch else { return }
+        do {
+            let originalServer = server
+            var origin:String?
+            if originalServer == nil {
+                inspectingSite = true
+                defer { inspectingSite = false }
+                origin = try await PeerIdentity.background { try PeerIdentity.savedOrigin() }
+            }
+            guard canSwitch, server === originalServer else { return }
+            let allowed:(RelaySite)->Bool = { [weak self] candidate in
+                guard let self, self.canSwitch, self.server === originalServer else { return false }
+                return originalServer?.accepts(candidate) ?? (candidate.valid && (origin.map(candidate.permits) ?? true))
+            }
+            if let index {
+                guard index != book.index else { return }
+                try book.select(index,accept:allowed)
+            } else {
+                NSApp.activate()
+                var trusted = book.key
+                if trusted == nil {
+                    guard let file = try chooseFile("先选择从独立渠道核实的签名公钥",extension:"pub") else { return }
+                    let key = try RelayManifest.publicKey(file)
+                    let confirm = NSAlert()
+                    confirm.messageText = "核对离线签名公钥"
+                    confirm.informativeText = "请与签发机的 SHA-256 逐字核对。确认后仅接受这把公钥签发的站点。\n\n" + RelayManifest.fingerprint(key)
+                    confirm.addButton(withTitle:"取消")
+                    confirm.addButton(withTitle:"指纹一致，继续")
+                    guard confirm.runModal() == .alertSecondButtonReturn, canSwitch else { return }
+                    trusted = key
+                }
+                guard let trusted, let file = try chooseFile("导入站点清单并启用主站",extension:"vrsites") else { return }
+                try book.install(file,key:trusted,accept:allowed)
+            }
+            guard let site else { return }
+            server?.changeSite(site)
+            status = book.index == 0 ? "已选择主站" : "已选择备用站"
+            session.message = status + "，请在手机上选择同一站点"
+            session.onChange()
+            draw()
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "未更改站点"
+            alert.informativeText = (error as? Notice)?.message ?? "无法读取所选文件"
+            alert.runModal()
+        }
+    }
     private var suspended:(remote:Bool,pairing:Data,backup:Bool)?
     private var window: NSWindow?
     private var sharedWindow:NSWindow?
@@ -34,8 +133,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
     func settingsSaved(from previous:Options) -> String? {
         guard isOn else { return nil }
         let next=session.options
-        guard previous.cloud == next.cloud, previous.workspace == next.workspace,
-              previous.configured == next.configured, session.cloudHint == nil,
+        guard previous.sameService(as:next), session.cloudHint == nil,
               session.allowed(), !session.blocked else {
             stop()
             status="服务或授权已变化，请重新开启手机连接"
@@ -63,12 +161,14 @@ final class PhonePane: NSObject, NSWindowDelegate {
             return self.session.cloudHint == nil ? nil : .preparation
         }
         bridge.secure = { IsSecureEventInputEnabled() }
+        bridge.isolateDraft = { [weak self] in self?.session.isolatePhoneDraft() }
         bridge.fault = { [weak self] issue in self?.session.onFault(issue) }
         bridge.available = { [weak self] in
             guard let self, self.session.allowed(), self.server?.connected == true, !self.session.running,
                   !IsSecureEventInputEnabled() else { return false }
             return true
         }
+        bridge.localRefine = { [weak self] in self?.session.options.localRefine ?? true }
         bridge.model = { [weak self] in
             guard let self, self.session.allowed() else { throw CancellationError() }
             let options = self.session.options
@@ -90,8 +190,16 @@ final class PhonePane: NSObject, NSWindowDelegate {
             return await self.session.write(text,id:UUID(),boardVersion:version,learn:!clipboard,phone:!clipboard,
                                             onProtected:self.bridge.protectWriting)
         }
-        bridge.pointer = { [weak self] in self?.session.allowed() == true && self?.pad.perform($0,$1,$2) == true }
-        bridge.release = { [weak self] in self?.pad.release() }
+        bridge.pointer = { [weak self] action,x,y in
+            guard let self, self.session.allowed(), !self.session.blocked,
+                  let server = self.server, server.connected else { return false }
+            if server.remote {
+                return self.bridge.remotePadEnabled && self.remotePad.perform(action,x,y)
+            }
+            return self.pad.perform(action,x,y)
+        }
+        bridge.padChanged = { [weak self] in self?.draw() }
+        bridge.release = { [weak self] in self?.pad.release(); self?.remotePad.release() }
         bridge.report = { [weak self] text,draft in
             guard let self else { return }
             if let draft { self.session.draft = draft }
@@ -108,7 +216,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
                 self.sound(nil)
                 opening = true
                 meter = Meter()
-                hud.begin(now,animate:true)
+                hud.begin(now,animate:true,deferredText:self.session.options.route.deferredText)
             case .audio(let block):
                 guard block.frameLength > 0 else { return }
                 hud.volume(meter.windows(block),now:now)
@@ -176,9 +284,8 @@ final class PhonePane: NSObject, NSWindowDelegate {
         if window == nil {
             let w = NSWindow(contentRect:NSMakeRect(0,0,398,466),styleMask:[.titled,.closable,.fullSizeContentView],
                              backing:.buffered,defer:false)
-            w.title = InstanceGate.displayName + " · 连接手机"
-            w.titleVisibility = .hidden
-            w.titlebarAppearsTransparent = true
+            w.title = InstanceGate.displayName
+            w.fuseTitlebar()
             w.isReleasedWhenClosed = false
             w.isRestorable = false
             w.sharingType = .none
@@ -217,7 +324,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
         sharedWindow=w
         pairingSetup = !isOn
         w.delegate=self
-        w.title=InstanceGate.displayName+" · 跨网配对"
+        w.title=InstanceGate.displayName
         w.isReleasedWhenClosed=false
         w.isRestorable=false
         w.sharingType = .readOnly
@@ -271,6 +378,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
         old?.onState = {}
         old?.stop()
         pad.enabled = false
+        remotePad.enabled = false
         status = ""
         confirming = false
         if window?.isVisible == true { draw() }
@@ -327,6 +435,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
         })
         self.server = server
         bridge.bind(server)
+        server.routeInfo = { [weak self] in self?.session.options.route }
         server.service = { [weak self, weak server] in
             guard let self, let server, self.session.allowed(), self.server === server, self.session.cloudHint == nil else { return nil }
             return self.session.options.cloud ? "CLOUD" : "LOCAL"
@@ -334,7 +443,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
         server.onState = { [weak self] in
             guard let self else { return }
             self.exportNotice=nil
-            if self.server?.connected != true { self.pad.enabled = false }
+            if self.server?.connected != true { self.pad.enabled = false; self.remotePad.enabled = false }
             self.reveal = false
             if self.sharedWindow != nil || self.window?.isVisible == true { self.draw() }
             self.didChange()
@@ -433,6 +542,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
                 _=label("在本人手机上完整输入下方配对码",compact ? 112:176,36,.systemFont(ofSize:compact ? 15:17))
                 let text=label(invitation,compact ? 164:236,compact ? 184:264,.monospacedSystemFont(ofSize:compact ? 17:20,weight:.regular))
                 text.lineBreakMode = .byCharWrapping
+                text.isSelectable = true
             } else {
                 let qr=NSImageView()
                 let side=compact ? 324:512
@@ -485,7 +595,7 @@ final class PhonePane: NSObject, NSWindowDelegate {
             case .preparing:return ("正在准备跨网配对","系统可能要求授权访问配对身份。")
             case .register:return ("跨网首次配对","首次请导出线路指纹，由站点管理员登记。\n仅与本人共享，下一步将显示限时配对码。")
             case .checking:return ("正在核对线路登记","通过后将显示仅限本次使用的配对码。")
-            case .connected:return ("手机已连接","跨网仅听写。请在手机上点按开始。")
+            case .connected:return ("手机已连接","可开始听写。触控板需在「连接手机」中单独开启。")
             case .waiting:return ("已配对 · 等待手机","在手机设置里点「重新连接」，无需扫码。")
             case .retry:return ("未能准备配对","请按提示处理后重试。")
             }
@@ -601,11 +711,24 @@ final class PhonePane: NSObject, NSWindowDelegate {
             self.draw()
         }
     }
+    static func padSwitch(remote:Bool, enabled:Bool, available:Bool) -> NSButton {
+        let check = NSButton(checkboxWithTitle:remote ? "本次允许跨网触控板" : "本次允许使用触控板",target:nil,action:nil)
+        check.tag = remote ? 1 : 0
+        check.isEnabled = available
+        check.state = enabled ? .on : .off
+        check.toolTip = remote ? "允许控制鼠标、滚动和本机编辑快捷键，断开后失效" : nil
+        return check
+    }
     @objc private func touch(_ sender: NSButton) {
-        guard session.allowed() else { return }
-        guard server?.remote == false, server?.connected == true else { return }
-        pad.enabled = sender.state == .on && AXIsProcessTrusted() && CGPreflightPostEventAccess()
-        status = sender.state == .on && !pad.enabled ? "请先在系统设置中允许辅助功能" : ""
+        let remote = sender.tag == 1
+        guard let server, server.remote == remote, server.connected else { return }
+        let enabled = sender.state == .on && session.allowed() && !session.blocked &&
+            AXIsProcessTrusted() && CGPreflightPostEventAccess()
+        if remote {
+            bridge.authorizeRemotePad(enabled)
+            remotePad.enabled = bridge.remotePadEnabled
+        } else { pad.enabled = enabled }
+        status = sender.state == .on && !enabled ? "请先在系统设置中允许辅助功能" : ""
         draw()
     }
     @objc private func toggle() { if preparing == nil { if server == nil { connect() } else { stop() } } }
@@ -620,7 +743,8 @@ final class PhonePane: NSObject, NSWindowDelegate {
     @objc private func yes() { server?.decide(allow:true) }
     @objc private func no() { server?.decide(allow:false) }
     @objc private func forget() {
-        guard session.allowed(), !active, server?.paired==true, preparing==nil else { return }
+        guard session.allowed(), !session.blocked, !session.running, !bridge.siteBusy, !inspectingSite,
+              server == nil || server?.paired==true, preparing==nil else { return }
         if !confirming { confirming=true;draw();return }
         stop()
         removing=true
@@ -642,7 +766,16 @@ final class PhonePane: NSObject, NSWindowDelegate {
     private func draw() {
         refreshShare()
         guard !pairingSetup, let window else { return }
+        populate(window)
+    }
+    func previewPad() -> NSView {
+        let proof = NSWindow(contentRect:NSMakeRect(0,0,398,466),styleMask:[.borderless],backing:.buffered,defer:false)
+        populate(proof,preview:true)
+        return proof.contentView!
+    }
+    private func populate(_ window:NSWindow,preview:Bool = false) {
         let page = Flipped(frame:NSMakeRect(0,0,398,466))
+        page.installBackground()
         window.contentView = page
         func put(_ view:NSView,_ x:Double,_ y:Double,_ width:Double,_ height:Double) {
             view.frame = NSMakeRect(x,y,width,height)
@@ -660,13 +793,16 @@ final class PhonePane: NSObject, NSWindowDelegate {
             let v = NSButton(title:title,target:self,action:selector)
             v.isEnabled = on
             v.bezelStyle = .push
-            put(v,x,y,width,35)
+            if selector == #selector(toggle) || selector == #selector(yes) ||
+                selector == #selector(renew) || selector == #selector(openRelay) {
+                page.mount(v,in:NSMakeRect(x,y-2,width,38))
+            } else { put(v,x,y,width,35) }
         }
-        let paired = server?.paired == true
-        let online = server?.connected == true
+        let paired = preview || server?.paired == true
+        let online = preview || server?.connected == true
         label(online ? "手机已连接" : paired ? "等待手机连接" : "连接手机",34,23,.semibold,.labelColor,32)
-        let remote = server?.remote == true
-        let location = remote ? "跨网 · 仅听写" : server == nil ? "仅在开启后接收" : "\(host):\(port)"
+        let remote = preview || server?.remote == true
+        let location = remote ? (bridge.remotePadEnabled ? "跨网 · 触控已授权" : "跨网 · 仅听写") : server == nil ? "仅在开启后接收" : "\(host):\(port)"
         label(session.options.service + "   ·   " + location,71,13,.regular,.secondaryLabelColor)
         if preparing != nil {
             let progress=NSProgressIndicator()
@@ -720,22 +856,23 @@ final class PhonePane: NSObject, NSWindowDelegate {
             let standby=server?.backup == true
             let reconnect=remote ? "手机设置 → 连接线路 → 切换到跨网" : "手机同网后，点右上角三点 → 重新连接"
             let guide=standby ? "手机设置 → 连接线路 → 同网优先，跨网备用" :
-                       online ? "没有可写焦点时，在 Mac 按 ⌘V 粘贴" : reconnect
+                       online ? "停录前选好输入位置，写入结果见菜单" : reconnect
             label(guide,254,13,.regular,.secondaryLabelColor,38)
-            if remote {
-                label(server?.relayStatus ?? "",307,13,.regular,.secondaryLabelColor)
-            } else {
-                let check = NSButton(checkboxWithTitle:"本次允许使用触控板",target:self,action:#selector(touch))
-                check.isEnabled = online
-                check.state = pad.enabled ? .on : .off
-                put(check,117,304,180,25)
-            }
+            let check = Self.padSwitch(remote:remote,enabled:remote ? bridge.remotePadEnabled : pad.enabled,
+                                       available:online && (preview || !remote || bridge.remotePadSupported))
+            check.target = self
+            check.action = #selector(touch)
+            put(check,108,304,204,25)
             if confirming { label("确认后旧手机将失效，新手机需要重新扫码",338,12,.medium) }
             else if !status.isEmpty { label(status,338,12,.regular,.systemOrange) }
             else if exportNotice != nil { label("线路指纹已保存",338,12,.regular,.secondaryLabelColor) }
-            else if site == nil { label("仅同网直连 · 本版未配置跨网服务",338,12,.regular,.secondaryLabelColor) }
+            else if !remote && site == nil { label("仅同网直连 · 本版未配置跨网服务",338,12,.regular,.secondaryLabelColor) }
             else if !remote, let note=server?.relayStatus, !note.isEmpty { label(note,338,12,.regular,.secondaryLabelColor) }
-            else if standby { label("同网优先 · 跨网仅听写",338,12,.regular,.secondaryLabelColor) }
+            else if remote {
+                label(online && !preview && !bridge.remotePadSupported ? "请更新手机端以开启触控板" :
+                    "断开即撤权 · 无跨网剪贴或传图",338,12,.regular,.secondaryLabelColor)
+            }
+            else if standby { label("同网优先 · 跨网触控须另授权",338,12,.regular,.secondaryLabelColor) }
             if confirming {
                 button("取消",79,364,112,#selector(keep))
                 button("确认解除配对",199,364,124,#selector(forget))
@@ -751,7 +888,8 @@ final class PhonePane: NSObject, NSWindowDelegate {
             let icon = NSImageView()
             icon.image = NSImage(systemSymbolName:"iphone.and.arrow.forward.inward",accessibilityDescription:nil)
                 ?? NSImage(systemSymbolName:"iphone",accessibilityDescription:nil)
-            icon.symbolConfiguration = .init(pointSize:57,weight:.light)
+            icon.symbolConfiguration = .init(pointSize:60,weight:.light)
+            icon.contentTintColor = .secondaryLabelColor
             put(icon,137,113,124,89)
             label("选择本机的局域网或私有隧道地址",218,15,.medium)
             let addresses = Self.addresses()
@@ -764,9 +902,15 @@ final class PhonePane: NSObject, NSWindowDelegate {
             popup.action = #selector(choose(_:))
             put(popup,87,254,224,32)
             label("新手机需扫码并在此确认，已配对手机可重连。\n锁屏暂停，解锁仅恢复已开启的配对连接。",304,13,.regular,.secondaryLabelColor,46)
-            if !status.isEmpty { label(status,358,12,.regular,.labelColor,44) }
-            else if addresses.isEmpty { label("请先连接局域网或自己的私有隧道",366,12,.regular,.secondaryLabelColor) }
-            else if site == nil { label("同网可用 · 本版未配置跨网服务",366,12,.regular,.secondaryLabelColor) }
+            if confirming {
+                button("取消",71,359,100,#selector(keep))
+                button("确认解除配对",180,359,150,#selector(forget))
+            } else {
+                button("解除已有或损坏的配对",87,364,224,#selector(forget),!session.running && !inspectingSite)
+            }
+            if !status.isEmpty { label(status,339,12,.regular,.labelColor,25) }
+            else if addresses.isEmpty { label("请先连接局域网或自己的私有隧道",339,12,.regular,.secondaryLabelColor) }
+            else if site == nil { label("同网可用 · 本版未配置跨网服务",339,12,.regular,.secondaryLabelColor) }
         }
         if server == nil, site != nil {
             button("开启同网",46,409,148,#selector(toggle),!host.isEmpty)

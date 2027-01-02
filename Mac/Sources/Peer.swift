@@ -104,6 +104,22 @@ struct PeerIdentity: Codable, Sendable {
          kSecAttrAccount as String: "direct"]
     }
     enum Access { case setup, reconnect, resume }
+    // 离线选站也必须按原配对核验。只区分确实没有记录和拒绝、损坏等读取失败，不补建身份。
+    static func savedOrigin() throws -> String? {
+        VaultLane.lock.lock()
+        defer { VaultLane.lock.unlock() }
+        var request = query
+        request[kSecReturnData as String] = true
+        var result:CFTypeRef?
+        let status = SecItemCopyMatching(request as CFDictionary,&result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = result as? Data,
+              let identity = try? JSONDecoder().decode(Self.self,from:data),
+              identity.remoteApproved == nil || identity.remoteSite != nil else {
+            throw Notice("无法核对原配对，请检查钥匙串。记录损坏可在连接手机窗口解除配对。")
+        }
+        return identity.remoteSite
+    }
     static func load(_ access: Access) throws -> PeerIdentity {
         VaultLane.lock.lock()
         defer { VaultLane.lock.unlock() }
